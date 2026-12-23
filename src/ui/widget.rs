@@ -409,9 +409,16 @@ impl App {
 
     /// 지금 자리를 사용자가 둔 자리로 기억한다
     fn keep_spot(&mut self) {
+        self.widget.stay = None;
+        if self.s.widget_at.is_none() {
+            // 처음 자리인 구석에 그대로 있으면 화면이 바뀌어도 구석을 따라가게 둔다
+            let ((at, m), w) = (self.widget_spot(), &self.widget);
+            if keep_in(at, (w.px(CARD.w), w.px(CARD.h)), &screen(m).1, gap_at(m)) == w.at {
+                return;
+            }
+        }
         self.s.widget_at = Some(self.widget.at);
         self.s.widget_screen = Some(id_of(self.widget.monitor()));
-        self.widget.stay = None;
     }
 
     /// `card` 자리에 있던 위젯의 크기를 바꾼다

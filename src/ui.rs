@@ -1092,7 +1092,11 @@ fn menu(hwnd: HWND, from: HWND) {
         return;
     };
     unsafe {
-        let (Ok(m), Ok(sizes)) = (CreatePopupMenu(), CreatePopupMenu()) else { return };
+        let Ok(m) = CreatePopupMenu() else { return };
+        let Ok(sizes) = CreatePopupMenu() else {
+            let _ = DestroyMenu(m);
+            return;
+        };
         for (i, (name, percent)) in widget::SIZES.into_iter().enumerate() {
             let mark = if percent == size { MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(sizes, mark, SIZE_ID + i, &HSTRING::from(format!("{name}\t{percent}%")));
@@ -1102,8 +1106,10 @@ fn menu(hwnd: HWND, from: HWND) {
         let _ = AppendMenuW(m, MF_STRING, 3, w!("설정 열기"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, if widget { MF_CHECKED } else { MF_STRING }, 5, w!("작은 위젯 보이기"));
-        let _ =
-            AppendMenuW(m, MF_POPUP | if widget { MF_STRING } else { MF_GRAYED }, sizes.0 as usize, w!("위젯 크기"));
+        let look = MF_POPUP | if widget { MF_STRING } else { MF_GRAYED };
+        if AppendMenuW(m, look, sizes.0 as usize, w!("위젯 크기")).is_err() {
+            let _ = DestroyMenu(sizes); // 붙이지 못한 메뉴는 따로 지워야 한다
+        }
         let _ = AppendMenuW(m, MF_STRING, 4, w!("프로그램 끝내기"));
         let _ = SetMenuDefaultItem(m, 3, 0);
         let mut p = POINT::default();
