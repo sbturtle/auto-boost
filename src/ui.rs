@@ -775,7 +775,7 @@ impl App {
     /// 새 화면에 없는 것에 초점이 있었으면 그 화면을 여닫는 단추나 고른 캐릭터로 옮긴다
     fn show_sheet(&mut self, sheet: Sheet) {
         let was = std::mem::replace(&mut self.sheet, sheet);
-        if was == Sheet::Looks {
+        if was == Sheet::Looks && sheet != Sheet::Looks {
             self.trouble = None; // 다른 화면에 있을 때 실패했으면 다음에 들어왔을 때 알린다
         }
         if self.focus.is_some_and(|c| !self.enabled(c)) {
