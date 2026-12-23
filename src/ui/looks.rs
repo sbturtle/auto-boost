@@ -74,8 +74,9 @@ impl App {
     }
 
     pub fn looks_activate(&mut self, c: Ctl) {
-        self.unread = false;
+        self.trouble = None;
         match c {
+            Ctl::Pet(Pet::Own) if self.taking.is_some() => return, // 아직 가져오는 중
             // 그림이 아직 없거나, 이미 고른 「내 그림」을 다시 누르면 파일을 고른다
             Ctl::Pet(Pet::Own) if self.own.is_none() || self.s.pet == Pet::Own => return self.ask(Ask::Picture),
             Ctl::Pet(p) => self.s.pet = p,
@@ -94,6 +95,24 @@ impl App {
         self.changed();
     }
 
+    /// 고른 그림을 가져온 뒤. 그사이 다른 캐릭터를 골랐으면 그대로 둔다.
+    pub fn took(&mut self, picture: Taken) {
+        let before = self.taking.take();
+        match picture {
+            Taken::Saved(file) => {
+                self.own = Picture::parse(&file);
+                if before == Some(self.s.pet) {
+                    self.s.pet = Pet::Own;
+                }
+                self.dress();
+            }
+            Taken::Unreadable => self.trouble = Some("이 그림은 열지 못했어요. 다른 그림을 골라 주세요"),
+            Taken::Unsaved => self.trouble = Some("그림을 저장하지 못했어요. 한 번 더 골라 주세요"),
+        }
+        self.redraw();
+        self.switch_if_idle();
+    }
+
     /// 고르는 창은 상태를 놓은 뒤에 띄운다
     fn ask(&self, what: Ask) {
         let _ = unsafe { PostMessageW(self.hwnd, WM_APP_ASK, WPARAM(what as usize), LPARAM(0)) };
@@ -108,16 +127,20 @@ impl App {
             self.draw_tile(g, p);
         }
 
+        let note = match self.taking {
+            Some(_) => Some(("그림을 가져오는 중이에요", t.sub)),
+            None => self.trouble.map(|words| (words, t.bad)),
+        };
         let label = |y: f32, s: &str| g.text(s, rect(L, y - 15.0, 44.0, 30.0), Font::Body, Align::Left, t.text);
         if self.s.pet.color().is_some() {
             label(TINT_Y, "색");
             self.draw_tints(g);
         } else {
-            let (words, ink) = match self.s.pet {
-                _ if self.unread => ("이 그림은 열지 못했어요. 다른 그림을 골라 주세요", t.bad),
-                Pet::Own => ("「내 그림」을 다시 누르면 다른 그림을 고를 수 있어요", t.sub),
-                _ => ("캐릭터 없이 물만 보여요", t.sub),
+            let usual = match self.s.pet {
+                Pet::Own => "「내 그림」을 다시 누르면 다른 그림을 고를 수 있어요",
+                _ => "캐릭터 없이 물만 보여요",
             };
+            let (words, ink) = note.unwrap_or((usual, t.sub));
             g.text(words, rect(L, TINT_Y - 15.0, R - L, 30.0), Font::Small, Align::Left, ink);
         }
 
@@ -131,10 +154,8 @@ impl App {
         let name = rect(SHOW.x + 16.0, SHOW.y, 200.0, SHOW.h);
         g.text("작은 위젯 보이기", name, Font::Body, Align::Left, t.text);
         self.draw_switch(g, Ctl::Widget, self.knobs[5]);
-        let (words, ink) = match self.unread && self.s.pet.color().is_some() {
-            true => ("이 그림은 열지 못했어요. 다른 그림을 골라 주세요", t.bad),
-            false => ("위젯의 양옆을 끌어도 크기를 바꿀 수 있어요", t.sub),
-        };
+        let note = note.filter(|_| self.s.pet.color().is_some());
+        let (words, ink) = note.unwrap_or(("위젯의 양옆을 끌어도 크기를 바꿀 수 있어요", t.sub));
         g.text(words, rect(0.0, 690.0, W, 20.0), Font::Small, Align::Center, ink);
     }
 
@@ -210,29 +231,27 @@ impl App {
 pub fn choose(hwnd: HWND, what: usize) {
     let Some(first) = app(|a| {
         let first = !std::mem::replace(&mut a.menu_open, true);
-        first.then(|| a.s.tint.or(a.s.pet.color()).unwrap_or(0))
+        first.then(|| (a.s.tint.or(a.s.pet.color()).unwrap_or(0), a.palette))
     }) else {
         return;
     };
-    let Some(now) = first else { return }; // 이미 고르는 중
+    let Some((now, mut palette)) = first else { return }; // 이미 고르는 중
     if what == Ask::Picture as usize {
-        let picked = picture::choose(hwnd);
+        if let Some(path) = picture::choose(hwnd) {
+            app(|a| {
+                a.taking = Some(a.s.pet);
+                a.behind(move || News::Picture(picture::take(&path)));
+                a.redraw();
+            });
+        }
+    } else {
+        let picked = hooks::tint().or_else(|| choose_tint(hwnd, now, &mut palette));
         app(|a| {
-            match picked {
-                Some(Some(p)) => {
-                    a.own = Some(p);
-                    a.s.pet = Pet::Own;
-                    a.dress();
-                }
-                Some(None) => a.unread = true,
-                None => {}
+            a.palette = palette;
+            if picked.is_some() {
+                a.s.tint = picked;
+                a.dress();
             }
-            a.redraw();
-        });
-    } else if let Some(c) = hooks::tint().or_else(|| choose_tint(hwnd, now)) {
-        app(|a| {
-            a.s.tint = Some(c);
-            a.dress();
         });
     }
     app(|a| {
@@ -241,16 +260,23 @@ pub fn choose(hwnd: HWND, what: usize) {
     });
 }
 
-fn choose_tint(hwnd: HWND, now: u32) -> Option<u32> {
-    // Windows 는 빨강과 파랑의 자리가 반대다
-    let swap = |c: u32| (c & 0xFF) << 16 | c & 0xFF00 | c >> 16 & 0xFF;
-    let mut kept = TINTS.map(|c| COLORREF(swap(c.unwrap_or(0xFFFFFF)))).to_vec();
-    kept.resize(16, COLORREF(0xFFFFFF));
+/// Windows는 빨강과 파랑의 자리가 반대다
+fn swap(c: u32) -> u32 {
+    (c & 0xFF) << 16 | c & 0xFF00 | c >> 16 & 0xFF
+}
+
+/// 색 고르는 창에 처음 채워 둘 내 색
+pub fn palette() -> [COLORREF; 16] {
+    std::array::from_fn(|i| COLORREF(swap(TINTS.get(i).copied().flatten().unwrap_or(0xFFFFFF))))
+}
+
+/// 창에서 더한 내 색은 `palette` 에 남는다
+fn choose_tint(hwnd: HWND, now: u32, palette: &mut [COLORREF; 16]) -> Option<u32> {
     let mut ask = CHOOSECOLORW {
         lStructSize: size_of::<CHOOSECOLORW>() as u32,
         hwndOwner: hwnd,
         rgbResult: COLORREF(swap(now)),
-        lpCustColors: kept.as_mut_ptr(),
+        lpCustColors: palette.as_mut_ptr(),
         Flags: CC_RGBINIT | CC_FULLOPEN,
         ..Default::default()
     };

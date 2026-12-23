@@ -1,11 +1,11 @@
-//! 사용자가 고른 그림. 작게 줄여서 이 PC 에만 저장하고, 원본은 건드리지 않는다.
+//! 사용자가 고른 그림. 작게 줄여서 이 PC에만 저장하고, 원본은 건드리지 않는다.
 //! `%LOCALAPPDATA%\AutoBoost\picture.bin` 에 너비, 높이(4바이트씩)와 픽셀(파랑, 초록, 빨강, 투명도)을 그대로 적는다.
 
 use crate::{hooks, settings};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use windows::core::{w, Interface, Result, HSTRING};
+use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{HWND, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
@@ -39,7 +39,7 @@ impl Picture {
         Self::parse(&std::fs::read(path()?).ok()?)
     }
 
-    fn parse(file: &[u8]) -> Option<Self> {
+    pub fn parse(file: &[u8]) -> Option<Self> {
         let (w, rest) = file.split_first_chunk::<4>()?;
         let (h, pixels) = rest.split_first_chunk::<4>()?;
         Self::new(u32::from_le_bytes(*w) as usize, u32::from_le_bytes(*h) as usize, pixels.to_vec())
@@ -122,21 +122,39 @@ impl Picture {
     }
 }
 
-/// 파일을 고르는 창을 띄우고, 고른 그림을 저장한다. 고르지 않으면 None, 열 수 없는 그림이면 `Some(None)`.
-pub fn choose(owner: HWND) -> Option<Option<Picture>> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let item = match hooks::picked() {
-            Some(path) => SHCreateItemFromParsingName(&HSTRING::from(path), None).ok(),
-            None => ask(owner).ok()?,
-        };
-        let read = item.and_then(|item| read(&item).ok().flatten()).and_then(Picture::trim);
-        Some(read.filter(Picture::save))
+/// 고른 그림을 가져온 결과
+pub enum Taken {
+    /// 저장한 파일의 내용
+    Saved(Vec<u8>),
+    Unreadable,
+    Unsaved,
+}
+
+/// 파일을 고르는 창을 띄운다. 취소하면 None
+pub fn choose(owner: HWND) -> Option<HSTRING> {
+    hooks::picked().map(HSTRING::from).or_else(|| unsafe { ask(owner) }.ok())
+}
+
+/// 고른 그림을 읽어서 저장한다. 느린 공유 폴더에 있으면 오래 걸리므로 다른 스레드에서 부른다.
+pub fn take(path: &HSTRING) -> Taken {
+    hooks::heavy();
+    let read = unsafe {
+        let ready = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let read = read(path).ok().flatten();
+        if ready {
+            CoUninitialize();
+        }
+        read
+    };
+    match read.and_then(Picture::trim) {
+        Some(p) if p.save() => Taken::Saved(p.format()),
+        Some(_) => Taken::Unsaved,
+        None => Taken::Unreadable,
     }
 }
 
-/// 취소하면 오류를 돌려준다
-unsafe fn ask(owner: HWND) -> Result<Option<IShellItem>> {
+unsafe fn ask(owner: HWND) -> Result<HSTRING> {
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     let kinds =
         [COMDLG_FILTERSPEC { pszName: w!("그림"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.heic") }];
     let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -144,12 +162,15 @@ unsafe fn ask(owner: HWND) -> Result<Option<IShellItem>> {
     d.SetFileTypes(&kinds)?;
     d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_DONTADDTORECENT)?;
     d.Show(owner)?;
-    d.GetResult().map(Some)
+    let name = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+    let path = HSTRING::from_wide(name.as_wide());
+    CoTaskMemFree(Some(name.0 as _));
+    path
 }
 
-/// 탐색기의 미리 보기 그림을 받아 온다. 사진의 방향과 여러 파일 형식을 Windows 가 알아서 맞춰 준다.
-unsafe fn read(item: &IShellItem) -> Result<Option<Picture>> {
-    let maker: IShellItemImageFactory = item.cast()?;
+/// 탐색기의 미리 보기 그림을 받아 온다. 사진의 방향과 여러 파일 형식을 Windows가 알아서 맞춰 준다.
+unsafe fn read(path: &HSTRING) -> Result<Option<Picture>> {
+    let maker: IShellItemImageFactory = SHCreateItemFromParsingName(path, None)?;
     let bmp = maker.GetImage(SIZE { cx: SIDE, cy: SIDE }, SIIGBF_THUMBNAILONLY)?;
     let mut size = BITMAP::default();
     GetObjectW(bmp, size_of::<BITMAP>() as i32, Some(&mut size as *mut _ as _));

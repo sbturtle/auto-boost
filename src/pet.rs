@@ -1,4 +1,4 @@
-//! 물에 떠서 사용률을 지켜보는 캐릭터. 모두 코드로 그려서 어떤 배율에서도 또렷하다.
+//! 물에 떠서 사용률을 지켜보는 캐릭터. 기본 캐릭터는 코드로 그려서 어떤 배율에서도 또렷하다.
 
 use crate::gfx::{alpha, mix, rgb, Color, Gfx, Path};
 use crate::picture::Picture;

@@ -12,7 +12,7 @@ use crate::boost::{self, Method, Outcome};
 use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
 use crate::pet::Pet;
-use crate::picture::Picture;
+use crate::picture::{Picture, Taken};
 use crate::record::{self, By, Recorder};
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
 use crate::settings::{Settings, WIDGET_SIZE};
@@ -176,6 +176,7 @@ enum News {
     Found(Option<Found>),
     /// 임시 파일의 용량
     Temp(u64),
+    Picture(Taken),
     Switched(bool),
 }
 
@@ -216,8 +217,12 @@ struct App {
     page: Page,
     /// 사용자가 고른 그림
     own: Option<Picture>,
-    /// 고른 그림을 열지 못했는지
-    unread: bool,
+    /// 고른 그림을 가져오는 중이면, 그림을 고를 때의 캐릭터
+    taking: Option<Pet>,
+    /// 고른 그림을 쓰지 못한 까닭
+    trouble: Option<&'static str>,
+    /// 색 고르는 창에 있는 내 색 열여섯 칸
+    palette: [COLORREF; 16],
     autostart: bool,
     update: Update,
     /// 새 버전을 물어보고 답을 기다리는 중
@@ -276,7 +281,9 @@ impl App {
             sheet: Sheet::Settings,
             page: Page::new(),
             own: Picture::load(),
-            unread: false,
+            taking: None,
+            trouble: None,
+            palette: looks::palette(),
             autostart: sys::autostart(),
             update: Update::Unknown,
             asking: false,
@@ -488,7 +495,7 @@ impl App {
     /// 받아 둔 새 버전이 있으면, 창이 닫혀 있고 하던 일이 없을 때 바꾼다
     fn switch_if_idle(&mut self) {
         let Update::Ready(new) = self.update else { return };
-        let busy = self.boosting || self.menu_open || self.widget.held() || self.open();
+        let busy = self.boosting || self.menu_open || self.taking.is_some() || self.widget.held() || self.open();
         if busy || !self.save() {
             return;
         }
@@ -526,6 +533,7 @@ impl App {
                 self.temp = Some(size);
                 self.redraw();
             }
+            News::Picture(p) => self.took(p),
             News::Switched(true) => return true,
             News::Switched(false) => {
                 self.update = Update::Reverted;
@@ -760,8 +768,21 @@ impl App {
 
     /// 아래쪽 판을 바꾼다
     fn turn_to(&mut self, sheet: Sheet) {
-        (self.sheet, self.unread) = (sheet, false);
+        self.show_sheet(sheet);
         self.open_page();
+    }
+
+    /// 새 화면에 없는 것에 초점이 있었으면 그 화면을 여닫는 단추나 고른 캐릭터로 옮긴다
+    fn show_sheet(&mut self, sheet: Sheet) {
+        let was = std::mem::replace(&mut self.sheet, sheet);
+        self.trouble = None;
+        if self.focus.is_some_and(|c| !self.enabled(c)) {
+            self.focus = Some(match (was, sheet) {
+                (_, Sheet::Looks) => Ctl::Pet(self.s.pet),
+                (Sheet::Looks, _) => Ctl::Looks,
+                _ => Ctl::Records,
+            });
+        }
     }
 
     fn edit(&mut self, f: Field) {
@@ -1117,7 +1138,7 @@ fn hide(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     app(|a| {
         a.commit();
-        a.sheet = Sheet::Settings;
+        a.show_sheet(Sheet::Settings);
         a.hover = None;
         a.buffer = None;
         if !a.widget.shown {
