@@ -1,0 +1,454 @@
+//! Direct2D 그리기 도우미. 좌표는 모두 배율 100% 기준이고 실제 배율은 `paint` 가 맞춘다.
+//! 소프트웨어 렌더러를 써서 그래픽 드라이버를 불러오지 않는다(메모리 절약).
+
+use std::cell::Cell;
+use std::mem::ManuallyDrop;
+use windows::core::{w, Interface, Result, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::*;
+
+// ---------------------------------------------------------------- 색과 좌표
+
+pub type Color = D2D1_COLOR_F;
+
+pub const fn rgb(hex: u32) -> Color {
+    Color {
+        r: ((hex >> 16) & 255) as f32 / 255.0,
+        g: ((hex >> 8) & 255) as f32 / 255.0,
+        b: (hex & 255) as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+pub fn alpha(c: Color, a: f32) -> Color {
+    Color { a, ..c }
+}
+
+/// 두 색 사이. `t` 가 0 이면 `a`, 1 이면 `b`.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let m = |a: f32, b: f32| a + (b - a) * t;
+    Color { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b), a: m(a.a, b.a) }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub const fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+impl Rect {
+    pub fn has(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+    pub fn grow(&self, d: f32) -> Rect {
+        rect(self.x - d, self.y - d, self.w + d * 2.0, self.h + d * 2.0)
+    }
+    pub fn mid(&self) -> (f32, f32) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+    fn meets(&self, o: Rect) -> bool {
+        self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
+    }
+    fn d2d(&self) -> D2D_RECT_F {
+        D2D_RECT_F { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h }
+    }
+}
+
+fn pt((x, y): (f32, f32)) -> D2D_POINT_2F {
+    D2D_POINT_2F { x, y }
+}
+
+// ---------------------------------------------------------------- 글꼴
+
+/// 화면에 쓰는 글자만 남긴 Pretendard. `assets/make_font.py` 로 만든다.
+const FACES: [&[u8]; 3] = [
+    include_bytes!("../assets/font-500.otf"),
+    include_bytes!("../assets/font-600.otf"),
+    include_bytes!("../assets/font-700.otf"),
+];
+const FAMILY: PCWSTR = w!("AutoBoost Sans");
+
+#[derive(Clone, Copy)]
+pub enum Font {
+    /// 메모리 사용률
+    Huge,
+    /// 사용률 옆의 % 기호
+    Unit,
+    /// 상태 한 줄
+    Head,
+    /// 값·버튼
+    Strong,
+    /// 문장
+    Body,
+    /// 보조 설명
+    Small,
+    /// 보조 설명 중 힘을 주는 것
+    Label,
+}
+
+/// 굵기, 크기, 글자 사이
+const STYLES: [(i32, f32, f32); 7] = [
+    (700, 84.0, -3.4),
+    (600, 34.0, 0.0),
+    (700, 17.0, -0.2),
+    (700, 15.0, 0.0),
+    (500, 15.0, 0.0),
+    (500, 13.0, 0.0),
+    (600, 13.0, 0.0),
+];
+
+#[derive(Clone, Copy)]
+pub enum Align {
+    Left,
+    Center,
+}
+
+// ---------------------------------------------------------------- 그리기
+
+/// 미리 그려 두는 메모리 화면
+struct Buffer {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    size: (i32, i32),
+}
+
+impl Buffer {
+    fn new(like: HDC, size: (i32, i32)) -> Self {
+        unsafe {
+            let dc = CreateCompatibleDC(like);
+            let bmp = CreateCompatibleBitmap(like, size.0, size.1);
+            Buffer { dc, bmp, old: SelectObject(dc, bmp), size }
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+pub struct Path(ID2D1PathGeometry);
+
+pub struct Gfx {
+    d2d: ID2D1Factory,
+    target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+    round: ID2D1StrokeStyle,
+    dashed: ID2D1StrokeStyle,
+    write: IDWriteFactory5,
+    loader: IDWriteInMemoryFontFileLoader,
+    fonts: Vec<IDWriteTextFormat>,
+    tabular: IDWriteTypography,
+    buffer: Option<Buffer>,
+    /// 이번에 다시 그리는 곳
+    dirty: Cell<Rect>,
+}
+
+impl Drop for Gfx {
+    fn drop(&mut self) {
+        let _ = unsafe { self.write.UnregisterFontFileLoader(&self.loader) };
+    }
+}
+
+impl Gfx {
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let target = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                // 배율은 paint 에서 직접 곱한다
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            })?;
+            let brush = target.CreateSolidColorBrush(&rgb(0), None)?;
+            let cap = |dash: Option<&[f32]>| {
+                d2d.CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        dashCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        miterLimit: 10.0,
+                        dashStyle: if dash.is_some() { D2D1_DASH_STYLE_CUSTOM } else { D2D1_DASH_STYLE_SOLID },
+                        dashOffset: 0.0,
+                    },
+                    dash,
+                )
+            };
+            let (round, dashed) = (cap(None)?, cap(Some(&[0.1, 3.4]))?);
+
+            let write: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let loader = write.CreateInMemoryFontFileLoader()?;
+            write.RegisterFontFileLoader(&loader)?;
+            let set = write.CreateFontSetBuilder()?;
+            for face in FACES {
+                let file =
+                    loader.CreateInMemoryFontFileReference(&write, face.as_ptr() as _, face.len() as u32, None)?;
+                set.AddFontFile(&file)?;
+            }
+            let faces = write.CreateFontCollectionFromFontSet(&set.CreateFontSet()?)?;
+            let mut fonts = vec![];
+            for (weight, size, _) in STYLES {
+                let f = write.CreateTextFormat(
+                    FAMILY,
+                    &faces,
+                    DWRITE_FONT_WEIGHT(weight),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("ko-KR"),
+                )?;
+                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                fonts.push(f);
+            }
+            // 1초마다 바뀌는 줄은 숫자 폭을 같게 해서 글자가 흔들리지 않게 한다
+            let tabular = write.CreateTypography()?;
+            tabular.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            })?;
+            // 색 번짐이 없는 회색 다듬기. 물 위의 흰 글자에도 색 테두리가 생기지 않는다.
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            target.SetTextRenderingParams(&write.cast::<IDWriteFactory2>()?.CreateCustomRenderingParams(
+                1.8,
+                0.5,
+                0.6,
+                0.0,
+                DWRITE_PIXEL_GEOMETRY_FLAT,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                DWRITE_GRID_FIT_MODE_DEFAULT,
+            )?);
+            let dirty = Cell::new(rect(0.0, 0.0, 0.0, 0.0));
+            Ok(Gfx { d2d, target, brush, round, dashed, write, loader, fonts, tabular, buffer: None, dirty })
+        }
+    }
+
+    /// 바뀐 곳(`dirty`)만 메모리에 그린 뒤 한 번에 옮긴다. 깜박이지 않고, 물결만 움직일 때 일이 훨씬 줄어든다.
+    pub fn paint(
+        &mut self,
+        to: HDC,
+        dirty: RECT,
+        size: (i32, i32),
+        dpi: u32,
+        draw: impl FnOnce(&Gfx) -> Result<()>,
+    ) -> Result<()> {
+        let (w, h) = (dirty.right - dirty.left, dirty.bottom - dirty.top);
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        if self.buffer.as_ref().map(|b| b.size) != Some(size) {
+            self.buffer = Some(Buffer::new(to, size));
+        }
+        let Some(dc) = self.buffer.as_ref().map(|b| b.dc) else { return Ok(()) };
+        let z = dpi as f32 / 96.0;
+        let (x, y) = (dirty.left as f32, dirty.top as f32);
+        self.dirty.set(rect(x / z, y / z, w as f32 / z, h as f32 / z));
+        unsafe {
+            self.target.BindDC(dc, &dirty)?;
+            // 옮기는 거리는 화면 픽셀 단위의 정수로 둔다. 배율을 곱하면 끝자리가 달라져서 글자가 1픽셀씩 어긋난다.
+            self.target.SetTransform(&Matrix3x2 { M11: z, M12: 0.0, M21: 0.0, M22: z, M31: -x, M32: -y });
+            self.target.BeginDraw();
+            let drawn = draw(self);
+            self.target.EndDraw(None, None)?;
+            drawn?;
+            BitBlt(to, dirty.left, dirty.top, w, h, dc, dirty.left, dirty.top, SRCCOPY)
+        }
+    }
+
+    /// 이번에 다시 그리는 곳에 걸치는지. 안 걸치면 그리지 않아도 된다.
+    pub fn sees(&self, r: Rect) -> bool {
+        self.dirty.get().meets(r)
+    }
+
+    fn ink(&self, c: Color) -> &ID2D1SolidColorBrush {
+        unsafe { self.brush.SetColor(&c) };
+        &self.brush
+    }
+
+    pub fn fill(&self, r: Rect, radius: f32, c: Color) {
+        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+        unsafe { self.target.FillRoundedRectangle(&rr, self.ink(c)) };
+    }
+
+    /// 테두리는 사각형 안쪽에 그려서 1px 선이 번지지 않게 한다
+    pub fn frame(&self, r: Rect, radius: f32, width: f32, c: Color) {
+        let radius = radius - width / 2.0;
+        let rr = D2D1_ROUNDED_RECT { rect: r.grow(-width / 2.0).d2d(), radiusX: radius, radiusY: radius };
+        unsafe { self.target.DrawRoundedRectangle(&rr, self.ink(c), width, None) };
+    }
+
+    pub fn dot(&self, (x, y): (f32, f32), radius: f32, c: Color) {
+        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: radius, radiusY: radius };
+        unsafe { self.target.FillEllipse(&e, self.ink(c)) };
+    }
+
+    /// 번짐 효과가 없는 렌더러라서 옅은 사각형을 겹쳐 그림자를 만든다. 가장자리가 띠처럼 보이지 않게 가운데 겹을 진하게 한다.
+    pub fn shadow(&self, r: Rect, radius: f32, blur: f32, strength: f32) {
+        if !self.sees(r.grow(blur)) {
+            return;
+        }
+        let steps = (blur * 0.7).ceil();
+        for i in 0..steps as i32 {
+            let at = (i as f32 + 0.5) / steps;
+            let weight = (1.0 - (at * 2.0 - 1.0).abs()) * 2.0 / steps;
+            let out = blur * (0.5 - at);
+            let r = rect(r.x, r.y + blur * 0.3, r.w, r.h).grow(out);
+            self.fill(r, (radius + out).max(0.0), alpha(rgb(0), strength * weight));
+        }
+    }
+
+    pub fn line(&self, a: (f32, f32), b: (f32, f32), width: f32, c: Color) {
+        unsafe { self.target.DrawLine(pt(a), pt(b), self.ink(c), width, &self.round) };
+    }
+
+    pub fn dots(&self, a: (f32, f32), b: (f32, f32), width: f32, c: Color) {
+        unsafe { self.target.DrawLine(pt(a), pt(b), self.ink(c), width, &self.dashed) };
+    }
+
+    // --- 도형 ---
+
+    pub fn path(&self, points: &[(f32, f32)], closed: bool) -> Result<Path> {
+        unsafe {
+            let p = self.d2d.CreatePathGeometry()?;
+            let sink = p.Open()?;
+            let points: Vec<D2D_POINT_2F> = points.iter().copied().map(pt).collect();
+            if let [first, rest @ ..] = &points[..] {
+                sink.BeginFigure(*first, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(rest);
+                sink.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+            }
+            sink.Close()?;
+            Ok(Path(p))
+        }
+    }
+
+    pub fn fill_path(&self, p: &Path, c: Color) {
+        unsafe { self.target.FillGeometry(&p.0, self.ink(c), None) };
+    }
+
+    pub fn trace(&self, p: &Path, width: f32, c: Color) {
+        unsafe { self.target.DrawGeometry(&p.0, self.ink(c), width, &self.round) };
+    }
+
+    /// 위에서 아래로 색이 바뀌는 붓. `stops` 는 (y 좌표, 색)이고 위에서부터 적는다.
+    fn fade(&self, stops: &[(f32, Color)]) -> Result<ID2D1LinearGradientBrush> {
+        let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+            return Err(windows::core::Error::empty());
+        };
+        let span = (last.0 - first.0).max(0.01);
+        let at: Vec<_> =
+            stops.iter().map(|&(y, color)| D2D1_GRADIENT_STOP { position: (y - first.0) / span, color }).collect();
+        let ends =
+            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt((0.0, first.0)), endPoint: pt((0.0, last.0)) };
+        unsafe {
+            let at = self.target.CreateGradientStopCollection(&at, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            self.target.CreateLinearGradientBrush(&ends, None, &at)
+        }
+    }
+
+    pub fn pour(&self, p: &Path, stops: &[(f32, Color)]) -> Result<()> {
+        unsafe { self.target.FillGeometry(&p.0, &self.fade(stops)?, None) };
+        Ok(())
+    }
+
+    pub fn pour_rect(&self, r: Rect, radius: f32, stops: &[(f32, Color)]) -> Result<()> {
+        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+        unsafe { self.target.FillRoundedRectangle(&rr, &self.fade(stops)?) };
+        Ok(())
+    }
+
+    /// 도형 안쪽에만 그린다. 물에 잠긴 글자의 색을 바꾸는 데 쓴다.
+    pub fn inside(&self, p: &Path, draw: impl FnOnce()) -> Result<()> {
+        let mut layer = D2D1_LAYER_PARAMETERS {
+            contentBounds: self.dirty.get().d2d(),
+            geometricMask: ManuallyDrop::new(Some(p.0.cast()?)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        unsafe {
+            self.target.PushLayer(&layer, None);
+            draw();
+            self.target.PopLayer();
+            ManuallyDrop::drop(&mut layer.geometricMask);
+        }
+        Ok(())
+    }
+
+    // --- 글자 ---
+
+    fn layout(&self, s: &str, font: Font, w: f32, h: f32) -> Result<IDWriteTextLayout> {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let all = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
+        unsafe {
+            let l = self.write.CreateTextLayout(&wide, &self.fonts[font as usize], w, h)?;
+            if matches!(font, Font::Head) {
+                l.SetTypography(&self.tabular, all)?;
+            }
+            l.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(0.0, STYLES[font as usize].2, 0.0, all)?;
+            Ok(l)
+        }
+    }
+
+    pub fn text(&self, s: &str, r: Rect, font: Font, align: Align, c: Color) {
+        if !self.sees(r) {
+            return;
+        }
+        let Ok(l) = self.layout(s, font, r.w, r.h) else { return };
+        unsafe {
+            let _ = l.SetTextAlignment(match align {
+                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            });
+            self.target.DrawTextLayout(pt((r.x, r.y)), &l, self.ink(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+    }
+
+    pub fn width(&self, s: &str, font: Font) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        match self.layout(s, font, 2000.0, 100.0) {
+            Ok(l) if unsafe { l.GetMetrics(&mut m) }.is_ok() => m.widthIncludingTrailingWhitespace,
+            _ => 0.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 글꼴에 없는 글자를 문구에 넣으면 그 글자만 다른 글꼴로 나온다
+    #[test]
+    fn font_has_every_letter_on_screen() {
+        let have = include_str!("../assets/font-glyphs.txt");
+        for source in [include_str!("ui.rs"), include_str!("ui/view.rs"), include_str!("boost.rs")] {
+            let code = source.lines().filter(|line| !line.trim_start().starts_with("//"));
+            for c in code.flat_map(|line| line.split('"').skip(1).step_by(2)).flat_map(str::chars) {
+                assert!(have.contains(c), "{c:?} 가 글꼴에 없습니다. assets/make_font.py 를 다시 돌리세요.");
+            }
+        }
+    }
+}

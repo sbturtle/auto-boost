@@ -1,0 +1,61 @@
+name: 빌드와 릴리스
+
+# main 에 올리면 시험과 빌드만 하고, v1.2.3 같은 태그를 올리면 릴리스까지 만든다.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  # GNU 도구로 빌드하면 Visual C++ 재배포 패키지가 없는 PC 에서도 실행된다
+  RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-gnu
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 태그와 버전 맞춰 보기
+        if: github.ref_type == 'tag'
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          grep -qx "version = \"$version\"" Cargo.toml || { echo "::error::Cargo.toml 의 version 이 $version 이 아닙니다"; exit 1; }
+          awk -v v="$version" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q . "$RUNNER_TEMP/notes.md" || { echo "::error::CHANGELOG.md 에 $version 내용이 없습니다"; exit 1; }
+
+      - name: Rust 준비
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      - name: 시험
+        run: cargo test --release --locked
+
+      - name: 빌드
+        run: cargo build --release --locked
+
+      - name: 켜지는지 확인
+        shell: pwsh
+        run: |
+          $p = Start-Process target/release/AutoBoost.exe -ArgumentList '--tray' -PassThru
+          Start-Sleep 5
+          if ($p.HasExited) { throw "켜자마자 꺼졌습니다(종료 코드 $($p.ExitCode))" }
+          Stop-Process $p
+
+      # 이미 설치된 프로그램은 최신 릴리스의 update.txt 를 보고 새 버전을 받아 간다
+      - name: 릴리스
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd target/release
+          printf 'version=%s\nsha256=%s\n' "${GITHUB_REF_NAME#v}" "$(sha256sum AutoBoost.exe | cut -d' ' -f1)" > update.txt
+          cat update.txt
+          gh release create "$GITHUB_REF_NAME" AutoBoost.exe update.txt --verify-tag \
+            --title "자동 부스트 ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"

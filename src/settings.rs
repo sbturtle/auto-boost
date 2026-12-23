@@ -1,0 +1,111 @@
+//! 설정 저장. `%LOCALAPPDATA%\AutoBoost\settings.ini` 에 `이름=값` 으로 둔다.
+
+use crate::boost::Method;
+use crate::rules::{Field, Rules};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Settings {
+    /// 사용자가 마지막으로 고른 켬/끔. 오래 잠잠해서 자동으로 꺼진 것은 여기에 남기지 않는다.
+    pub on: bool,
+    pub rules: Rules,
+    pub method: Method,
+    /// 새 버전이 나오면 알아서 바꿀지
+    pub update: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { on: false, rules: Rules::default(), method: Method::Quiet, update: true }
+    }
+}
+
+fn path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AutoBoost").join("settings.ini"))
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Self::parse(&t)).unwrap_or_default()
+    }
+
+    /// 저장했으면 true. 백신이나 백업 프로그램이 파일을 잠깐 붙잡고 있으면 실패할 수 있다.
+    pub fn save(&self) -> bool {
+        let Some(p) = path() else { return true };
+        let tmp = p.with_extension("tmp");
+        let _ = p.parent().map(std::fs::create_dir_all);
+        // 쓰다가 끊겨도 기존 설정이 깨지지 않게 다른 이름으로 쓴 뒤 바꾼다
+        std::fs::write(&tmp, self.format()).and_then(|_| std::fs::rename(&tmp, &p)).is_ok()
+    }
+
+    fn format(&self) -> String {
+        let r = &self.rules;
+        format!(
+            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\n",
+            self.on, r.threshold, r.every, r.slow_on, r.slow_after, r.slow_every, r.stop_on, r.stop_after,
+            if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update,
+        )
+    }
+
+    /// 모르는 줄은 무시하고, 범위를 벗어난 값은 범위 안으로 맞춘다.
+    fn parse(text: &str) -> Self {
+        let mut s = Self::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            let field = match k {
+                "threshold" => Some(Field::Threshold),
+                "every" => Some(Field::Every),
+                "slow_after" => Some(Field::SlowAfter),
+                "slow_every" => Some(Field::SlowEvery),
+                "stop_after" => Some(Field::StopAfter),
+                _ => None,
+            };
+            if let (Some(f), Ok(n)) = (field, v.parse()) {
+                s.rules.set(f, n);
+            }
+            match (k, v.parse::<bool>()) {
+                ("on", Ok(b)) => s.on = b,
+                ("slow_on", Ok(b)) => s.rules.slow_on = b,
+                ("stop_on", Ok(b)) => s.rules.stop_on = b,
+                ("update", Ok(b)) => s.update = b,
+                _ => {}
+            }
+            if k == "method" {
+                s.method = if v == "pc-manager" { Method::PcManager } else { Method::Quiet };
+            }
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 저장한_그대로_읽는다() {
+        let rules = Rules {
+            threshold: 73,
+            every: 7,
+            slow_on: false,
+            slow_after: 45,
+            slow_every: 12,
+            stop_on: false,
+            stop_after: 90,
+        };
+        let s = Settings { on: true, rules, method: Method::PcManager, update: false };
+        assert_eq!(Settings::parse(&s.format()), s);
+        assert_eq!(Settings::parse(&Settings::default().format()), Settings::default());
+    }
+
+    #[test]
+    fn 깨진_설정은_기본값이나_범위_안으로_고친다() {
+        assert_eq!(Settings::parse(""), Settings::default());
+        assert_eq!(Settings::parse("쓰레기\n=\nthreshold=abc\non=maybe\nmethod=?\n"), Settings::default());
+        let s = Settings::parse("threshold=300\nevery=0\r\nslow_every=99999\r\non = true\r\n");
+        assert_eq!((s.rules.threshold, s.rules.every, s.rules.slow_every, s.on), (95, 1, 240, true));
+    }
+}
