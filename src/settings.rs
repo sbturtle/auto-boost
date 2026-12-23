@@ -12,11 +12,22 @@ pub struct Settings {
     pub method: Method,
     /// 새 버전이 나오면 알아서 바꿀지
     pub update: bool,
+    /// 작은 위젯을 띄울지
+    pub widget: bool,
+    /// 사용자가 위젯을 옮겨 둔 자리(화면 픽셀). 옮긴 적이 없으면 없다.
+    pub widget_at: Option<(i32, i32)>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { on: false, rules: Rules::default(), method: Method::Quiet, update: true }
+        Settings {
+            on: false,
+            rules: Rules::default(),
+            method: Method::Quiet,
+            update: true,
+            widget: false,
+            widget_at: None,
+        }
     }
 }
 
@@ -40,11 +51,15 @@ impl Settings {
 
     fn format(&self) -> String {
         let r = &self.rules;
-        format!(
-            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\n",
+        let mut s = format!(
+            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\n",
             self.on, r.threshold, r.every, r.slow_on, r.slow_after, r.slow_every, r.stop_on, r.stop_after,
-            if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update,
-        )
+            if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update, self.widget,
+        );
+        if let Some((x, y)) = self.widget_at {
+            s += &format!("widget_at={x},{y}\n");
+        }
+        s
     }
 
     /// 모르는 줄은 무시하고, 범위를 벗어난 값은 범위 안으로 맞춘다.
@@ -71,10 +86,15 @@ impl Settings {
                 ("slow_on", Ok(b)) => s.rules.slow_on = b,
                 ("stop_on", Ok(b)) => s.rules.stop_on = b,
                 ("update", Ok(b)) => s.update = b,
+                ("widget", Ok(b)) => s.widget = b,
                 _ => {}
             }
             if k == "method" {
                 s.method = if v == "pc-manager" { Method::PcManager } else { Method::Quiet };
+            }
+            if k == "widget_at" {
+                s.widget_at =
+                    v.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
             }
         }
         s
@@ -96,7 +116,16 @@ mod tests {
             stop_on: false,
             stop_after: 90,
         };
-        let s = Settings { on: true, rules, method: Method::PcManager, update: false };
+        let mut s = Settings {
+            on: true,
+            rules,
+            method: Method::PcManager,
+            update: false,
+            widget: true,
+            widget_at: Some((-2100, 40)), // 왼쪽 모니터는 좌표가 음수다
+        };
+        assert_eq!(Settings::parse(&s.format()), s);
+        s.widget_at = None;
         assert_eq!(Settings::parse(&s.format()), s);
         assert_eq!(Settings::parse(&Settings::default().format()), Settings::default());
     }
@@ -107,5 +136,8 @@ mod tests {
         assert_eq!(Settings::parse("쓰레기\n=\nthreshold=abc\non=maybe\nmethod=?\n"), Settings::default());
         let s = Settings::parse("threshold=300\nevery=0\r\nslow_every=99999\r\non = true\r\n");
         assert_eq!((s.rules.threshold, s.rules.every, s.rules.slow_every, s.on), (95, 1, 240, true));
+        for bad in ["widget_at=", "widget_at=3", "widget_at=a,b", "widget_at=1,2,3", "widget_at=99999999999,0"] {
+            assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
+        }
     }
 }

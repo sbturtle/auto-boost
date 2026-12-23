@@ -1,10 +1,12 @@
-//! 창 하나와 트레이 메뉴. 상태(App)는 창 스레드에서만 만지고, 정리 작업만 다른 스레드에서 돈다.
-//! 배치와 그리기는 `ui/view.rs` 에 있다.
+//! 창과 트레이 메뉴. 상태(App)는 창 스레드에서만 만지고, 정리 작업만 다른 스레드에서 돈다.
+//! 창의 배치와 그리기는 `ui/view.rs`, 작은 위젯은 `ui/widget.rs` 에 있다.
 
 mod view;
+mod water;
+mod widget;
 
 use crate::boost::{self, Method, Outcome};
-use crate::gfx::{Gfx, Rect};
+use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
 use crate::settings::Settings;
@@ -13,8 +15,10 @@ use crate::tray::{icon, Tray};
 use crate::update::{self, Found, Version};
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use view::{pop_at, Theme, H, PERCENT, TANK_END, W};
+use water::{near, Stir, Water};
+use widget::{beside, monitor_at, overlap, Widget};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -31,18 +35,16 @@ pub const CLASS: PCWSTR = w!("AutoBoostWindow");
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_NEWS: u32 = WM_APP + 3;
+const WM_APP_ROOM: u32 = WM_APP + 4;
 
 // 타이머
-const TICK: usize = 1; // 창이 보일 때 1초마다 숫자 갱신
+const TICK: usize = 1; // 창이나 위젯이 보일 때 1초마다 숫자 갱신
 const CHECK: usize = 2; // 다음 확인 시각
 const FRAME: usize = 3; // 물결·스위치가 움직이는 동안
 const REPEAT: usize = 4; // −/+ 를 누르고 있을 때
 const SAVE: usize = 5; // 설정 저장(연속 변경은 한 번으로 모은다)
 const TRAY: usize = 6; // 트레이 등록 재시도
 const UPDATE: usize = 7; // 새 버전 확인
-
-/// 평소 물결이 흐르는 빠르기
-const CALM: f32 = 0.9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ctl {
@@ -56,6 +58,7 @@ enum Ctl {
     Now,
     Quiet,
     Manager,
+    Widget,
     Autostart,
     Update,
     // 값을 눌렀을 때 뜨는 조절 판
@@ -65,7 +68,7 @@ enum Ctl {
 }
 
 /// Tab 으로 옮겨 다니는 순서
-const FOCUS: [Ctl; 13] = [
+const FOCUS: [Ctl; 14] = [
     Ctl::Power,
     Ctl::Value(Field::Threshold),
     Ctl::Now,
@@ -77,6 +80,7 @@ const FOCUS: [Ctl; 13] = [
     Ctl::Stop,
     Ctl::Quiet,
     Ctl::Manager,
+    Ctl::Widget,
     Ctl::Autostart,
     Ctl::Update,
 ];
@@ -130,6 +134,8 @@ struct App {
     stopped_at: Option<String>,
     boosting: bool,
     last: Option<(String, Outcome)>,
+    /// 마지막 부스트가 끝난 때(PC 가 깨어 있던 시간)
+    boosted_at: u64,
     mem: Memory,
     autostart: bool,
     update: Update,
@@ -140,6 +146,7 @@ struct App {
     tray: Tray,
     menu_open: bool,
     gfx: Option<Gfx>,
+    buffer: Option<Buffer>,
     theme: Theme,
     hover: Option<Ctl>,
     down: Option<Ctl>,
@@ -150,17 +157,13 @@ struct App {
     drag: Option<Drag>,
     /// 마지막으로 휠을 굴린 값과 자리. 기준선이 마우스 밑에서 빠져나가도 이어서 굴릴 수 있게 한다.
     wheel: Option<(Field, f32, f32)>,
-    /// 스위치 손잡이 위치(0=끔, 1=켬): 전원, 늦추기, 끄기, 시작 프로그램, 자동 업데이트
-    knobs: [f32; 5],
-    /// 화면에 보이는 물 높이(%). 실제 사용률을 따라 천천히 움직인다.
-    level: f32,
-    /// 물결의 크기·흐르는 빠르기·지금 위치, 기포가 올라온 정도
-    swell: f32,
-    flow: f32,
-    phase: f32,
-    rise: f32,
+    /// 스위치 손잡이 위치(0=끔, 1=켬): 전원, 늦추기, 끄기, 시작 프로그램, 자동 업데이트, 위젯
+    knobs: [f32; 6],
+    water: Water,
     last_frame: Option<Instant>,
-    placed: bool,
+    widget: Widget,
+    /// 프로그램이 창을 놓은 자리. 지금 자리와 다르면 사용자가 옮긴 것이다. 띄운 적이 없으면 없다.
+    placed: Option<(i32, i32)>,
     news: (Sender<News>, Receiver<News>),
 }
 
@@ -174,7 +177,7 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 }
 
 impl App {
-    fn new(hwnd: HWND, dpi: u32, stopped_at: Option<String>) -> Self {
+    fn new(hwnd: HWND, widget: Widget, dpi: u32, stopped_at: Option<String>) -> Self {
         let mut a = App {
             hwnd,
             dpi,
@@ -183,6 +186,7 @@ impl App {
             stopped_at,
             boosting: false,
             last: None,
+            boosted_at: 0,
             mem: sys::memory(),
             autostart: sys::autostart(),
             update: Update::Unknown,
@@ -191,6 +195,7 @@ impl App {
             tray: Tray::new(hwnd, WM_APP_TRAY, dpi),
             menu_open: false,
             gfx: None,
+            buffer: None,
             theme: Theme::load(),
             hover: None,
             down: None,
@@ -199,14 +204,11 @@ impl App {
             edit: None,
             drag: None,
             wheel: None,
-            knobs: [0.0; 5],
-            level: 0.0,
-            swell: 1.0,
-            flow: 0.0,
-            phase: 0.0,
-            rise: 0.0,
+            knobs: [0.0; 6],
+            water: Water::at(0.0),
             last_frame: None,
-            placed: false,
+            widget,
+            placed: None,
             news: channel(),
         };
         if a.s.on && a.stopped_at.is_none() {
@@ -215,6 +217,8 @@ impl App {
         a.rest();
         a.arm();
         a.refresh_tray();
+        a.show_widget();
+        a.pulse();
         // 켜자마자 바쁜 때는 피한다
         a.timer(UPDATE, MINUTE as u32);
         a
@@ -242,8 +246,22 @@ impl App {
         let _ = unsafe { InvalidateRect(self.hwnd, Some(&r), false) };
     }
 
-    fn switches(&self) -> [bool; 5] {
-        [self.watch.is_some(), self.s.rules.slow_on, self.s.rules.stop_on, self.autostart, self.s.update]
+    fn switches(&self) -> [bool; 6] {
+        let r = &self.s.rules;
+        [self.watch.is_some(), r.slow_on, r.stop_on, self.autostart, self.s.update, self.s.widget]
+    }
+
+    fn open(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    /// 창이나 위젯이 보이는 동안에만 1초마다 다시 잰다
+    fn pulse(&self) {
+        if self.open() || self.s.widget {
+            self.timer(TICK, 1_000);
+        } else {
+            self.stop_timer(TICK);
+        }
     }
 
     // --- 확인과 부스트 ---
@@ -375,7 +393,7 @@ impl App {
     /// 받아 둔 새 버전이 있으면, 창이 닫혀 있고 하던 일이 없을 때 바꾼다
     fn switch_if_idle(&mut self) {
         let Update::Ready(new) = self.update else { return };
-        let busy = self.boosting || self.menu_open || unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        let busy = self.boosting || self.menu_open || self.widget.held() || self.open();
         if busy || !self.save() {
             return;
         }
@@ -400,6 +418,7 @@ impl App {
             News::Boosted(r) => {
                 self.boosting = false;
                 self.last = Some((sys::clock_hhmm(), r));
+                self.boosted_at = sys::awake_ms();
                 self.measure();
                 self.switch_if_idle();
             }
@@ -446,10 +465,18 @@ impl App {
     /// 움직임 없이 제자리에 둔다
     fn rest(&mut self) {
         self.knobs = self.switches().map(|on| on as u8 as f32);
-        self.level = self.mem.percent as f32;
-        (self.swell, self.flow) = (1.0, 0.0);
+        let level = self.mem.percent as f32;
+        self.water.settle(level);
+        self.widget.water.settle(level);
+        self.halt();
+    }
+
+    fn halt(&mut self) {
         self.last_frame = None;
         self.stop_timer(FRAME);
+        if std::mem::take(&mut self.widget.filling) && !self.open() {
+            boost::trim_self();
+        }
     }
 
     /// 바뀐 값까지 부드럽게 움직이기 시작한다
@@ -463,9 +490,15 @@ impl App {
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             )
         };
-        if !allowed.as_bool() || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+        if !allowed.as_bool() || hooks::still() || !(self.open() || self.widget.shown) {
             self.rest();
+            self.refresh_widget(false);
         } else if self.last_frame.is_none() {
+            // 1초마다 재는 값은 늘 조금씩 다르다. 위젯은 늘 떠 있으므로 조금 바뀐 것은 움직이지 않고 그냥 옮긴다.
+            let (water, level) = (&mut self.widget.water, self.mem.percent as f32);
+            if (water.level - level).abs() < 3.0 {
+                water.level = level;
+            }
             self.last_frame = Some(Instant::now());
             self.timer(FRAME, 15);
         }
@@ -476,45 +509,43 @@ impl App {
         let now = Instant::now();
         let Some(before) = self.last_frame.replace(now) else { return };
         let dt = now.duration_since(before).as_secs_f32().min(0.1);
-        // 남은 거리의 일정 비율씩 다가간다. 도착했으면 false.
-        let near = |v: &mut f32, goal: f32, speed: f32, close: f32| {
-            let d = goal - *v;
-            *v = if d.abs() < close { goal } else { *v + d * (1.0 - (-speed * dt).exp()) };
-            *v != goal
-        };
         let goals = self.switches().map(|on| on as u8 as f32);
         let mut sliding = false;
         for (k, goal) in self.knobs.iter_mut().zip(goals) {
-            sliding |= near(k, goal, 16.0, 0.01);
+            sliding |= near(k, goal, 16.0 * dt, 0.01);
         }
-        let (swell, flow) = match (self.boosting, self.in_front()) {
-            (true, _) => (2.6, 5.0),
-            (_, true) => (1.0, CALM),
-            _ => (1.0, 0.0),
+        let mut next = sliding.then_some(15);
+        let mut sooner = |wait: Option<u32>| next = [next, wait].into_iter().flatten().min();
+        if self.open() {
+            sooner(self.stir_window(dt, sliding));
+        }
+        if self.widget.shown {
+            let wait = self.stir_widget(dt);
+            sooner(wait);
+            self.refresh_widget(sliding || wait.is_some());
+        }
+        match next {
+            Some(wait) => self.timer(FRAME, wait),
+            None => self.halt(),
+        }
+    }
+
+    /// 창의 물을 움직이고, 바뀐 곳만 다시 그린다
+    fn stir_window(&mut self, dt: f32, sliding: bool) -> Option<u32> {
+        let stir = match (self.boosting, self.in_front()) {
+            (true, _) => Stir::Rough,
+            (_, true) => Stir::Calm,
+            _ => Stir::Still,
         };
         let was = self.waves();
-        let mut moving = near(&mut self.level, self.mem.percent as f32, 5.0, 0.05);
-        moving |= near(&mut self.swell, swell, 2.0, 0.02);
-        moving |= near(&mut self.flow, flow, 2.0, 0.02);
-        self.phase += self.flow * dt;
-        // 기포는 물결이 거셀 때만 올라온다. 잔잔할 때는 물 표면만 다시 그리면 되도록.
-        let bubbling = (self.flow - CALM).max(0.0);
-        self.rise += bubbling * dt;
-
+        let next = self.water.step(dt, self.mem.percent as f32, stir);
         let now = self.waves();
-        match (sliding, bubbling > 0.0) {
+        match (sliding, self.water.bubbling()) {
             (true, _) => self.redraw(),
             (_, true) => self.redraw_rows(0.0, TANK_END),
             _ => self.redraw_rows(was.0.min(now.0), was.1.max(now.1)),
         }
-        if sliding || bubbling > 0.0 || (self.level - self.mem.percent as f32).abs() > 1.0 {
-            self.timer(FRAME, 15);
-        } else if moving || self.flow > 0.0 {
-            self.timer(FRAME, 33);
-        } else {
-            self.last_frame = None;
-            self.stop_timer(FRAME);
-        }
+        next
     }
 
     // --- 입력 ---
@@ -586,15 +617,16 @@ impl App {
                 }
                 self.changed();
             }
+            Ctl::Widget => self.set_widget(!self.s.widget),
             Ctl::Now => self.boost(false),
-            Ctl::Value(f) => self.open(f),
+            Ctl::Value(f) => self.edit(f),
             // 창 단추는 상태를 놓은 뒤에 창 함수가 처리한다. −/+ 는 누르는 순간 이미 움직였다.
             Ctl::Minimize | Ctl::Close | Ctl::Minus | Ctl::Plus | Ctl::Entry => {}
         }
         self.redraw();
     }
 
-    fn open(&mut self, f: Field) {
+    fn edit(&mut self, f: Field) {
         self.edit = Some(Edit { field: f, at: pop_at(self.area(Ctl::Value(f))), typed: None });
     }
 
@@ -727,7 +759,7 @@ impl App {
     fn char(&mut self, c: char) {
         if self.edit.is_none() && c.is_ascii_digit() {
             if let Some(Ctl::Value(f)) = self.focus.filter(|&c| self.enabled(c)) {
-                self.open(f);
+                self.edit(f);
             }
         }
         if let Some(e) = &mut self.edit {
@@ -755,13 +787,15 @@ impl App {
             let dc = BeginPaint(self.hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(self.hwnd, &mut rc);
-            if let (Some(mut g), true) = (self.gfx.take().or_else(|| Gfx::new().ok()), rc.right > 0) {
-                let done = g.paint(dc, ps.rcPaint, (rc.right, rc.bottom), self.dpi, |g| self.draw(g));
+            if let (Some(g), true) = (self.gfx.take().or_else(|| Gfx::new().ok()), rc.right > 0) {
+                let mut b = self.buffer.take();
+                let done = g.paint(dc, &mut b, (ps.rcPaint, (rc.right, rc.bottom)), self.dpi, |g| self.draw(g));
                 if let Err(e) = &done {
                     hooks::log(&format!("paint {e:?}"));
                 }
                 // 실패하면 버리고 다음에 새로 만든다
                 self.gfx = done.is_ok().then_some(g);
+                self.buffer = b;
                 hooks::areas(|| {
                     let all = [Ctl::Minus, Ctl::Plus, Ctl::Entry, Ctl::Minimize, Ctl::Close].into_iter().chain(FOCUS);
                     all.map(|c| (format!("{c:?}"), self.area(c))).collect()
@@ -808,11 +842,11 @@ pub fn run(in_tray: bool, stopped_at: Option<String>) -> Result<()> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND as *const _ as _, 4);
         let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
-        let new = App::new(hwnd, dpi_of(hwnd), stopped_at);
+        let new = App::new(hwnd, Widget::new(me)?, dpi_of(hwnd), stopped_at);
         APP.with(|a| *a.borrow_mut() = Some(new));
         match_theme(hwnd);
         if !in_tray {
-            show(hwnd);
+            show(hwnd, false);
         }
 
         let mut m = MSG::default();
@@ -828,7 +862,7 @@ pub fn run(in_tray: bool, stopped_at: Option<String>) -> Result<()> {
 
 fn dpi_of(hwnd: HWND) -> u32 {
     hooks::dpi().unwrap_or_else(|| unsafe {
-        let area = work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+        let area = screen(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)).1;
         fit(GetDpiForWindow(hwnd), area.bottom - area.top)
     })
 }
@@ -838,11 +872,14 @@ fn fit(dpi: u32, height: i32) -> u32 {
     dpi.min((height as f32 * 96.0 / H) as u32)
 }
 
-/// 작업 표시줄을 뺀 화면
-fn work_area(m: HMONITOR) -> RECT {
+/// 화면 전체와, 거기서 작업 표시줄을 뺀 곳
+fn screen(m: HMONITOR) -> (RECT, RECT) {
+    if let Some(fake) = hooks::screen() {
+        return (fake, fake);
+    }
     let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = unsafe { GetMonitorInfoW(m, &mut i) };
-    i.rcWork
+    (i.rcMonitor, i.rcWork)
 }
 
 /// 창 테두리도 밝은·어두운 테마에 맞춘다
@@ -851,35 +888,65 @@ fn match_theme(hwnd: HWND) {
     let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4) };
 }
 
-/// 처음에는 트레이 가까운 오른쪽 아래에 띄우고, 그 뒤로는 사용자가 옮긴 자리를 지킨다.
-fn show(hwnd: HWND) {
+/// 창을 그 화면의 배율에 맞춰 옮긴다. `at` 은 창 크기, 화면, 띄우는 간격을 받아 자리를 정한다.
+fn move_to(hwnd: HWND, m: HMONITOR, at: impl FnOnce((i32, i32), &RECT, i32) -> (i32, i32)) {
+    let area = screen(m).1;
+    unsafe {
+        if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != m {
+            // 먼저 그 화면으로 옮겨야 배율을 알 수 있다
+            let _ = SetWindowPos(hwnd, None, area.left, area.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let dpi = dpi_of(hwnd);
+        app(|a| a.dpi = dpi);
+        let (w, h) = size(dpi);
+        let (x, y) = at((w, h), &area, 12 * dpi as i32 / 96);
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        app(|a| a.placed = Some((x, y)));
+    }
+}
+
+fn rect_of(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    r
+}
+
+/// 창이 위젯에 가리면 위젯 옆으로 옮긴다. 위젯에서 연 창(`follow`)은 가리지 않아도 옆으로 온다.
+fn make_room(hwnd: HWND, follow: bool) {
+    let Some(Some((card, m))) = app(|a| a.widget.shown.then(|| (a.widget.card(), a.widget.monitor()))) else {
+        return;
+    };
+    let now = rect_of(hwnd);
+    if follow || overlap(&now, &card) {
+        let from = (!follow).then_some((now.left, now.top));
+        move_to(hwnd, m, |size, area, gap| beside(&card, size, area, gap, from));
+    }
+}
+
+/// 창을 연다. 처음에는 트레이 가까운 오른쪽 아래나 누른 위젯 옆에 띄우고, 사용자가 옮긴 뒤로는 그 자리를 지킨다.
+fn show(hwnd: HWND, from_widget: bool) {
     // 새 버전으로 바꾸는 2~3초 동안은 곧 사라질 창을 보이지 않는다
     if app(|a| a.update == Update::Switching) != Some(false) {
         return;
     }
     unsafe {
         let was_open = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
-        if app(|a| std::mem::replace(&mut a.placed, true)) == Some(false) {
+        let (now, placed) = (rect_of(hwnd), app(|a| a.placed).flatten());
+        let follow = from_widget && !was_open && placed.is_none_or(|at| at == (now.left, now.top));
+        if placed.is_none() {
             let mut at = POINT::default();
             let _ = GetCursorPos(&mut at);
-            let area = work_area(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST));
-            // 먼저 그 모니터로 옮겨야 배율을 알 수 있다
-            let _ = SetWindowPos(hwnd, None, area.left, area.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let dpi = dpi_of(hwnd);
-            app(|a| a.dpi = dpi);
-            let (w, h) = size(dpi);
-            let gap = 12 * dpi as i32 / 96;
-            let (x, y) = (area.right - w - gap, (area.bottom - h - gap).max(area.top));
-            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            move_to(hwnd, monitor_at(at.x, at.y), |(w, h), area, gap| {
+                (area.right - w - gap, (area.bottom - h - gap).max(area.top))
+            });
         }
         app(|a| {
             a.mem = sys::memory();
             a.autostart = sys::autostart();
-            a.timer(TICK, 1_000);
             if !was_open {
                 // 열 때마다 바닥에서부터 물이 차오른다
-                a.rest();
-                (a.level, a.swell, a.flow) = (0.0, 2.6, 4.0);
+                a.knobs = a.switches().map(|on| on as u8 as f32);
+                a.water.refill();
             }
         });
         // 다 그린 뒤에 보여서 흰 화면이 번쩍이지 않게 한다
@@ -887,11 +954,19 @@ fn show(hwnd: HWND) {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &BOOL::from(on) as *const _ as _, 4);
         };
         cover(!was_open);
-        let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let shy = hooks::many(); // 시험하는 동안 사용자가 쓰던 창을 뒤로 보내지 않는다
+        let how = if shy { SW_SHOWNA } else { SW_SHOW };
+        let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { how });
+        make_room(hwnd, follow);
         let _ = UpdateWindow(hwnd);
         cover(false);
-        let _ = SetForegroundWindow(hwnd);
-        app(|a| a.animate());
+        if !shy {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        app(|a| {
+            a.pulse();
+            a.animate();
+        });
     }
 }
 
@@ -899,13 +974,25 @@ fn hide(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     app(|a| {
         a.commit();
-        a.stop_timer(TICK);
-        a.rest();
         a.hover = None;
-        a.gfx = None;
+        a.buffer = None;
+        if !a.widget.shown {
+            a.rest();
+            a.gfx = None;
+        }
+        a.pulse();
         a.switch_if_idle();
     });
     boost::trim_self();
+}
+
+/// 위젯을 눌렀을 때: 창이 앞에 나와 있으면 닫고, 아니면 연다
+fn toggle(hwnd: HWND) {
+    if app(|a| a.open() && a.in_front()) == Some(true) {
+        hide(hwnd);
+    } else {
+        show(hwnd, true);
+    }
 }
 
 fn size(dpi: u32) -> (i32, i32) {
@@ -913,8 +1000,11 @@ fn size(dpi: u32) -> (i32, i32) {
     (px(W), px(H))
 }
 
-fn menu(hwnd: HWND) {
-    let Some((on, busy, false)) = app(|a| (a.watch.is_some(), a.boosting, a.update == Update::Switching)) else {
+/// 트레이 아이콘이나 위젯(`from`)을 오른쪽 단추로 눌렀을 때
+fn menu(hwnd: HWND, from: HWND) {
+    let Some((on, busy, widget, false)) =
+        app(|a| (a.watch.is_some(), a.boosting, a.s.widget, a.update == Update::Switching))
+    else {
         return;
     };
     unsafe {
@@ -923,17 +1013,22 @@ fn menu(hwnd: HWND) {
         let _ = AppendMenuW(m, if busy { MF_GRAYED } else { MF_STRING }, 2, w!("지금 부스트"));
         let _ = AppendMenuW(m, MF_STRING, 3, w!("설정 열기"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(m, if widget { MF_CHECKED } else { MF_STRING }, 5, w!("작은 위젯 보이기"));
         let _ = AppendMenuW(m, MF_STRING, 4, w!("프로그램 끝내기"));
         let _ = SetMenuDefaultItem(m, 3, 0);
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         // 이 창을 앞으로 가져와야 메뉴 밖을 눌렀을 때 메뉴가 닫힌다
-        let _ = SetForegroundWindow(hwnd);
+        let before = GetForegroundWindow();
+        let _ = SetForegroundWindow(from);
         app(|a| a.menu_open = true);
-        let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, None);
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, from, None);
+        let _ = PostMessageW(from, WM_NULL, WPARAM(0), LPARAM(0));
         app(|a| a.menu_open = false);
         let _ = DestroyMenu(m);
+        if from != hwnd {
+            let _ = SetForegroundWindow(before); // 위젯은 쓰던 창을 방해하지 않는다
+        }
         match picked.0 {
             1 => {
                 app(|a| a.set_power(!on));
@@ -941,9 +1036,12 @@ fn menu(hwnd: HWND) {
             2 => {
                 app(|a| a.boost(false));
             }
-            3 => show(hwnd),
+            3 => show(hwnd, false),
             4 => {
                 let _ = DestroyWindow(hwnd);
+            }
+            5 => {
+                app(|a| a.set_widget(!widget));
             }
             _ => {
                 app(|a| a.switch_if_idle());
@@ -960,6 +1058,20 @@ fn to_client(hwnd: HWND, (x, y): (i32, i32)) -> (i32, i32) {
     let mut p = POINT { x, y };
     let _ = unsafe { ScreenToClient(hwnd, &mut p) };
     (p.x, p.y)
+}
+
+/// 마우스가 창을 벗어나면 WM_MOUSELEAVE 를 받는다
+fn track_leave(hwnd: HWND) {
+    if hooks::many() {
+        return; // 시험에서는 실제 마우스가 창 위에 없다
+    }
+    let mut t = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    let _ = unsafe { TrackMouseEvent(&mut t) };
 }
 
 extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -992,7 +1104,11 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             return LRESULT(1);
         }
         WM_TIMER => app(|a| match w.0 {
-            TICK => a.measure(),
+            TICK => {
+                a.show_widget();
+                a.measure();
+                a.switch_if_idle(); // 새 버전을 받았을 때 위젯을 누르고 있었으면 놓은 뒤에 바꾼다
+            }
             CHECK => a.check(),
             FRAME => a.frame(),
             REPEAT => match a.down {
@@ -1010,13 +1126,7 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         })
         .is_some(),
         WM_MOUSEMOVE => app(|a| {
-            let mut t = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = unsafe { TrackMouseEvent(&mut t) };
+            track_leave(hwnd);
             let (x, y) = at(point(l), a);
             a.mouse_move(x, y);
         })
@@ -1073,7 +1183,11 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             true
         }
         WM_APP_SHOW => {
-            show(hwnd);
+            show(hwnd, false);
+            true
+        }
+        WM_APP_ROOM => {
+            make_room(hwnd, false);
             true
         }
         WM_APP_NEWS => {
@@ -1084,8 +1198,8 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_APP_TRAY => {
             match l.0 as u32 & 0xFFFF {
-                NIN_SELECT => show(hwnd),
-                WM_CONTEXTMENU => menu(hwnd),
+                NIN_SELECT => show(hwnd, false),
+                WM_CONTEXTMENU => menu(hwnd, hwnd),
                 WM_MOUSEMOVE => {
                     app(|a| a.measure());
                 }
@@ -1095,7 +1209,7 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_DPICHANGED => {
             let r = unsafe { *(l.0 as *const RECT) };
-            let area = work_area(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) });
+            let area = screen(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }).1;
             let dpi = fit((w.0 & 0xFFFF) as u32, area.bottom - area.top);
             app(|a| a.dpi = dpi);
             let (w, h) = size(dpi);
@@ -1103,10 +1217,16 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             app(|a| a.redraw());
             true
         }
+        WM_DISPLAYCHANGE => {
+            app(|a| a.fit_widget());
+            false
+        }
         WM_SETTINGCHANGE => {
             app(|a| {
                 a.theme = Theme::load();
-                a.redraw();
+                a.widget.stale();
+                a.animate();
+                a.fit_widget(); // 작업 표시줄을 옮겼을 때도 이 메시지가 온다
             });
             match_theme(hwnd);
             false
@@ -1154,8 +1274,9 @@ mod tests {
 
     #[test]
     fn 창이_화면보다_길어지지_않는다() {
-        // 1080p 노트북(작업 표시줄 48px)의 100·150·175%, 768p 의 100%
-        for (dpi, screen, want) in [(96, 1032, 96), (144, 1032, 144), (168, 1032, 145), (96, 728, 96)] {
+        // 1080p 노트북(작업 표시줄 48px)의 100·125·150·175%, 768p 의 100%
+        for (dpi, screen, want) in [(96, 1032, 96), (120, 1032, 120), (144, 1032, 137), (168, 1032, 137), (96, 728, 96)]
+        {
             assert_eq!(fit(dpi, screen), want);
             assert!(size(fit(dpi, screen)).1 <= screen);
         }
