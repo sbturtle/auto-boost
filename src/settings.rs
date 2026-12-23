@@ -23,7 +23,7 @@ pub struct Settings {
     pub record: bool,
     /// 사용자가 위젯을 옮겨 둔 자리(화면 픽셀). 옮긴 적이 없으면 없다.
     pub widget_at: Option<(i32, i32)>,
-    /// 그 자리가 있는 모니터. 모니터를 떼었는지 알아볼 때 쓴다. 1.2.0 까지의 설정에는 없다.
+    /// 그 자리가 있는 모니터. 모니터를 떼었는지 알아볼 때 쓴다. 1.2.0까지의 설정에는 없다.
     pub widget_screen: Option<u32>,
     /// 위젯의 크기(%)
     pub widget_size: u32,

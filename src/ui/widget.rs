@@ -109,6 +109,8 @@ pub struct Widget {
     pub shown: bool,
     /// 카드 왼쪽 위의 화면 자리
     at: (i32, i32),
+    /// 둔 자리를 바꾸지 않은 채 가장자리를 끌었을 때의 자리와 그 모니터. 둔 모니터가 돌아오면 쓰지 않는다.
+    stay: Option<((i32, i32), u32)>,
     dpi: u32,
     pub water: Water,
     hover: Option<Part>,
@@ -157,6 +159,7 @@ impl Widget {
             hover: None,
             touched: Instant::now(),
             press: None,
+            stay: None,
             filling: false,
             buffer: None,
             drawn: None,
@@ -336,11 +339,6 @@ impl App {
             let (at, m) = self.widget_spot();
             self.put_widget(at, m);
             self.draw_widget();
-            // 예전 버전은 모니터를 적지 않았다. 둔 자리에 그대로 나왔으면 지금 모니터로 적어 둔다.
-            if self.s.widget_screen.is_none() && self.s.widget_at == Some(self.widget.at) {
-                self.keep_spot();
-                self.changed();
-            }
         } else {
             w.buffer = None;
             if !self.open() {
@@ -366,10 +364,29 @@ impl App {
     fn widget_spot(&self) -> ((i32, i32), HMONITOR) {
         match self.s.widget_at {
             Some((x, y)) => {
-                ((x, y), monitor_at(x.saturating_add(CARD.w as i32 / 2), y.saturating_add(CARD.h as i32 / 2)))
+                let m = monitor_at(x.saturating_add(CARD.w as i32 / 2), y.saturating_add(CARD.h as i32 / 2));
+                let at = match self.widget.stay {
+                    Some((at, id)) if id == id_of(m) => at,
+                    _ if self.s.widget_screen.is_none() => self.old_spot((x, y), m),
+                    _ => (x, y),
+                };
+                (at, m)
             }
             None => ((i32::MAX, i32::MAX), unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }),
         }
+    }
+
+    /// 1.2.0까지는 크기가 늘 100%였다. 그때 둔 자리에서 지금 크기로 바꾼 자리
+    fn old_spot(&self, at: (i32, i32), m: HMONITOR) -> (i32, i32) {
+        let area = screen(m).1;
+        let sized = |dpi: u32| {
+            let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+            (px(CARD.w), px(CARD.h))
+        };
+        let (w, h) = sized(dpi_at(m));
+        let (x, y) = keep_in(at, (w, h), &area, gap_at(m));
+        let card = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        resized(&card, sized(self.widget_dpi(m)), &area, card.left + card.right > area.left + area.right)
     }
 
     /// 모니터나 배율, 작업 표시줄이 바뀌었을 때
@@ -385,7 +402,7 @@ impl App {
         ((dpi_at(m) * self.s.widget_size + 50) / 100).min(most_dpi(&screen(m).1, gap_at(m)))
     }
 
-    /// 위젯이 사용자가 둔 모니터에 있는지. 그 모니터를 떼었으면 다른 모니터에 나와 있다.
+    /// 위젯이 사용자가 둔 모니터에 있는지. 그 모니터를 떼었으면 다른 모니터에 나와 있다. 모르면 아니라고 본다.
     fn at_home(&self) -> bool {
         self.s.widget_at.is_none() || self.s.widget_screen == Some(id_of(self.widget.monitor()))
     }
@@ -394,6 +411,7 @@ impl App {
     fn keep_spot(&mut self) {
         self.s.widget_at = Some(self.widget.at);
         self.s.widget_screen = Some(id_of(self.widget.monitor()));
+        self.widget.stay = None;
     }
 
     /// `card` 자리에 있던 위젯의 크기를 바꾼다
@@ -527,6 +545,8 @@ impl App {
         if p.moved {
             if !p.part.is_edge() || self.widget.card() != p.card && self.at_home() {
                 self.keep_spot();
+            } else if self.widget.card() != p.card {
+                self.widget.stay = Some((self.widget.at, id_of(self.widget.monitor())));
             }
             self.changed();
             if p.pulled {
