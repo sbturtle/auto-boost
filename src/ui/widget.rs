@@ -67,10 +67,15 @@ struct Press {
     from: (i32, i32),
     /// 카드 안에서 잡은 곳(배율 100% 기준)
     grip: (f32, f32),
-    /// 누를 때 카드가 있던 자리와 크기(%)
+    /// 누를 때 카드가 있던 자리와 보이던 크기(%)
     card: RECT,
     size: u32,
+    /// 사용자가 고른 크기(%). 작은 화면에서는 보이는 것보다 클 수 있다.
+    chosen: u32,
+    /// 많이 움직여서 클릭이 아닌지
     moved: bool,
+    /// 가장자리를 옆으로 끌어서 크기를 바꾸는 중인지
+    pulled: bool,
 }
 
 /// 카드에 적는 글자
@@ -194,7 +199,7 @@ impl Widget {
 
     /// 가장자리를 끌어 크기를 바꾸는 중인지
     fn resizing(&self) -> bool {
-        self.press.as_ref().is_some_and(|p| p.moved && p.part.is_edge())
+        self.press.as_ref().is_some_and(|p| p.pulled)
     }
 
     /// 다음에 꼭 다시 그리게 한다
@@ -349,9 +354,13 @@ impl App {
         ((dpi_at(m) * self.s.widget_size + 50) / 100).min(most_dpi(&screen(m).1, gap_at(m)))
     }
 
-    /// 위젯이 사용자가 둔 자리에 있는지. 그 화면이 없어졌으면 다른 곳에 나와 있다.
-    fn at_home(&self, card: &RECT) -> bool {
-        self.s.widget_at.is_none_or(|at| at == (card.left, card.top))
+    /// 위젯이 사용자가 둔 화면에 있는지. 그 화면이 없어졌으면 다른 화면에 나와 있다.
+    fn at_home(&self) -> bool {
+        let all = screen(self.widget.monitor()).0;
+        self.s.widget_at.is_none_or(|(x, y)| {
+            let (x, y) = (x.saturating_add(CARD.w as i32 / 2), y.saturating_add(CARD.h as i32 / 2));
+            (all.left..all.right).contains(&x) && (all.top..all.bottom).contains(&y)
+        })
     }
 
     /// `card` 자리에 있던 위젯의 크기를 바꾼다
@@ -366,7 +375,7 @@ impl App {
     /// 메뉴에서 크기를 골랐을 때
     pub fn choose_size(&mut self, size: u32) {
         let card = self.widget.card();
-        if self.widget.shown && self.at_home(&card) {
+        if self.widget.shown && self.at_home() {
             let area = screen(self.widget.monitor()).1;
             self.size_widget(size, card, card.left + card.right > area.left + area.right);
             // 옮긴 적이 없으면 화면 구석에 그대로 둔다
@@ -429,7 +438,9 @@ impl App {
             grip: (x - CARD.x, y - CARD.y),
             card: w.card(),
             size,
+            chosen: self.s.widget_size,
             moved: false,
+            pulled: false,
         });
         unsafe { SetCapture(w.hwnd) };
         self.animate();
@@ -449,9 +460,7 @@ impl App {
         };
         let (x, y) = to_screen(w.hwnd, at);
         if !p.moved {
-            // 가장자리는 옆으로 끌 때만 크기를 바꾼다
-            let tall = if p.part.is_edge() { 0 } else { (y - p.from.1).abs() };
-            if (x - p.from.0).abs().max(tall) <= slack {
+            if (x - p.from.0).abs().max((y - p.from.1).abs()) <= slack {
                 return; // 살짝 흔들린 클릭을 끌기로 보지 않는다
             }
             p.moved = true;
@@ -460,12 +469,18 @@ impl App {
             }
         }
         if p.part.is_edge() {
+            if !p.pulled && (x - p.from.0).abs() <= slack {
+                return; // 위아래로만 움직였다
+            }
+            p.pulled = true;
             // 끄는 가장자리가 마우스를 따라오고 반대쪽은 그대로 있는다
-            let (card, left, size) = (p.card, p.part == Part::Left, p.size);
+            let (card, left, size, chosen) = (p.card, p.part == Part::Left, p.size, p.chosen);
             let by = if left { p.from.0 - x } else { x - p.from.0 };
             let (m, real) = (w.monitor(), dpi_at(w.monitor()));
             let most = most_dpi(&screen(m).1, gap_at(m)) * 100 / real;
-            let size = percent_of(size, by, real).min(most.max(*WIDGET_SIZE.start()));
+            // 화면이 작아서 더 커질 수 없으면 골라 둔 크기를 그대로 둔다
+            let full = by >= 0 && chosen > size;
+            let size = if full { chosen } else { percent_of(size, by, real).min(most.max(*WIDGET_SIZE.start())) };
             return self.size_widget(size, card, left);
         }
         let (m, grip) = (monitor_at(x, y), p.grip);
@@ -477,11 +492,11 @@ impl App {
     fn release_widget(&mut self, at: Option<(i32, i32)>) -> Option<Part> {
         let p = self.widget.press.take()?;
         if p.moved {
-            if !p.part.is_edge() || self.at_home(&p.card) {
+            if !p.part.is_edge() || p.pulled && self.at_home() {
                 self.s.widget_at = Some(self.widget.at);
             }
             self.changed();
-            if p.part.is_edge() {
+            if p.pulled {
                 self.fit_widget();
                 self.ask_room();
             }
