@@ -51,9 +51,11 @@ pub fn find(known: &[PathBuf]) -> Found {
     let beside = std::env::current_exe().ok().map(|me| me.with_file_name("AutoBoost.exe"));
     let startup = startup();
     let mut programs: Vec<PathBuf> = vec![];
+    // 남의 프로그램 자리도 섞여 있다. 우리 파일이 하나라도 확인된 자리만 고른다.
     for exe in known.iter().cloned().chain(running).chain(startup.clone()).chain(beside).chain(sys::tray_files()) {
         let twice = programs.iter().any(|k| k.as_os_str().eq_ignore_ascii_case(&exe));
-        if !twice && !ours_at(&exe).is_empty() {
+        let sure = known.contains(&exe);
+        if !twice && !ours_at(&exe, sure).is_empty() {
             programs.push(exe);
         }
     }
@@ -64,7 +66,7 @@ pub fn find(known: &[PathBuf]) -> Found {
     Found { programs, startup: startup.is_some(), settings: !setting_files().is_empty(), records, unsure }
 }
 
-/// `programs`와 등록, 설정, 기록을 지운다. 떠 있는 프로그램을 끝내지 못하면 아무것도 지우지 않고 false.
+/// `find`가 찾은 `programs`와 등록, 설정, 기록을 지운다. 떠 있는 프로그램을 끝내지 못하면 아무것도 지우지 않고 false.
 /// 지우지 못한 것이 있는지는 다시 찾아보면 안다.
 /// 떠 있던 프로그램은 끝나면서 설정을 저장하므로, 지울 파일은 모두 끝낸 뒤에 찾는다.
 pub fn remove(programs: &[PathBuf]) -> bool {
@@ -79,7 +81,7 @@ pub fn remove(programs: &[PathBuf]) -> bool {
     for folder in [record::folder(), settings::path().and_then(|p| Some(p.parent()?.to_path_buf()))] {
         let _ = folder.map(fs::remove_dir);
     }
-    programs.iter().flat_map(|exe| ours_at(exe)).for_each(|f| wipe(&f));
+    programs.iter().flat_map(|exe| ours_at(exe, true)).for_each(|f| wipe(&f));
     true
 }
 
@@ -95,8 +97,10 @@ fn setting_files() -> Vec<PathBuf> {
 
 /// `exe` 자리에 있는 우리 파일. 업데이트가 끊겼으면 새 파일이나 이전 파일이 옆에 남아 있다.
 /// 이름이 비슷한 남의 파일일 수도 있어서 하나씩 따로 확인한다.
-fn ours_at(exe: &Path) -> Vec<PathBuf> {
-    update::files_of(exe.to_path_buf()).into_iter().filter(|f| is_ours(f) || is_blank(f)).collect()
+/// 빈 파일은 확인할 길이 없으므로, 우리 자리라고 이미 확인했을 때(`sure`)만 우리 것으로 본다.
+fn ours_at(exe: &Path, sure: bool) -> Vec<PathBuf> {
+    let ours = |f: &PathBuf| is_ours(f) || sure && is_blank(f);
+    update::files_of(exe.to_path_buf()).into_iter().filter(ours).collect()
 }
 
 /// `exe` 자리에 있지만 받다가 끊겼거나 다른 프로그램이 붙잡고 있어서 누구 것인지 읽지 못한 파일

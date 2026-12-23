@@ -74,10 +74,20 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-/// 폴더가 길어서 잘려도 파일 이름은 보이게 앞에 적는다
-fn place(f: &Path) -> String {
-    let name = f.file_name().unwrap_or_default().to_string_lossy();
-    format!("{name} · {}", f.parent().unwrap_or(f).display())
+/// 한 폴더에 있는 파일들의 이름과 그 폴더. 폴더가 길어서 잘려도 이름은 보이게 앞에 적는다.
+/// 뒤의 파일은 끝만 다르므로 끝만 적는다(AutoBoost.exe.new, .old).
+/// 다른 폴더에도 있으면 몇 곳인지 적는다. 앞의 것을 지우고 다시 누르면 다음 폴더가 나온다.
+fn places(files: &[PathBuf]) -> String {
+    let mut folders: Vec<&Path> = files.iter().filter_map(|f| f.parent()).collect();
+    folders.dedup();
+    let Some(first) = folders.first() else { return String::new() };
+    let mut here = files.iter().filter(|f| f.parent() == Some(first));
+    let mut names = here.next().and_then(|f| f.file_name()).unwrap_or_default().to_string_lossy().to_string();
+    for end in here.filter_map(|f| f.extension()) {
+        names += &format!(", .{}", end.to_string_lossy());
+    }
+    let many = if folders.len() > 1 { format!("{}곳 · ", folders.len()) } else { String::new() };
+    format!("{many}{names} · {}", first.display())
 }
 
 impl App {
@@ -216,7 +226,7 @@ impl App {
             let y = PANEL.y + 6.0 + ROW * i as f32;
             let gone = had && !left;
             let note = match self.step {
-                Step::Unsure if had && left => place(&self.left.unsure[0]),
+                Step::Unsure if had && left => places(&self.left.unsure),
                 Step::Left if had && left => "지우지 못했어요".into(),
                 Step::Done | Step::Left | Step::Unsure if gone => "지웠어요".into(),
                 _ => note,
