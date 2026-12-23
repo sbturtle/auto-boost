@@ -24,6 +24,10 @@ const GAP: f32 = 12.0;
 const DRAG: f32 = 4.0;
 /// 부스트한 결과를 보여 주는 시간
 const FRESH: u64 = 10_000;
+/// 이만큼 안쪽까지는 양옆 가장자리로 본다. 끌면 크기가 바뀐다.
+const EDGE: f32 = 8.0;
+/// 메뉴에서 고르는 크기(%)
+pub const SIZES: [(&str, u32); 4] = [("작게", 80), ("보통", 100), ("크게", 130), ("아주 크게", 160)];
 /// 마우스를 올려 둔 채 가만히 있으면 물결도 멈추는 시간
 const LULL: Duration = Duration::from_secs(4);
 
@@ -32,6 +36,15 @@ pub enum Part {
     Card,
     Boost,
     Hide,
+    /// 양옆 가장자리
+    Left,
+    Right,
+}
+
+impl Part {
+    fn is_edge(self) -> bool {
+        matches!(self, Part::Left | Part::Right)
+    }
 }
 
 fn part(x: f32, y: f32) -> Part {
@@ -39,6 +52,8 @@ fn part(x: f32, y: f32) -> Part {
     match (near(HIDE, 11.0), near(BUTTON, BUTTON_R + 3.0)) {
         (true, _) => Part::Hide,
         (_, true) => Part::Boost,
+        _ if x < EDGE => Part::Left,
+        _ if x >= CARD.w - EDGE => Part::Right,
         _ => Part::Card,
     }
 }
@@ -52,6 +67,8 @@ struct Press {
     from: (i32, i32),
     /// 카드 안에서 잡은 곳(배율 100% 기준)
     grip: (f32, f32),
+    /// 누를 때 카드가 있던 자리
+    card: RECT,
     moved: bool,
 }
 
@@ -60,6 +77,7 @@ struct Words {
     n: String,
     /// 숫자 뒤에 붙는 % 의 자리
     unit: f32,
+    cpu: String,
     line: String,
 }
 
@@ -67,6 +85,7 @@ struct Words {
 #[derive(PartialEq)]
 struct Face {
     percent: i64,
+    cpu: String,
     line: String,
     threshold: u32,
     /// 기준을 넘었는지. 숫자는 그대로여도 물 색이 바뀐다.
@@ -172,6 +191,11 @@ impl Widget {
         self.press.as_ref().is_some_and(|p| self.hover == Some(p.part))
     }
 
+    /// 가장자리를 끌어 크기를 바꾸는 중인지
+    fn resizing(&self) -> bool {
+        self.press.as_ref().is_some_and(|p| p.moved && p.part.is_edge())
+    }
+
     /// 다음에 꼭 다시 그리게 한다
     pub fn stale(&mut self) {
         self.drawn = None;
@@ -192,6 +216,19 @@ fn dpi_at(m: HMONITOR) -> u32 {
     let (mut x, mut y) = (96, 96);
     let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
     hooks::dpi().unwrap_or(x)
+}
+
+/// 카드의 너비가 `width` 일 때의 크기(%). 원래 크기 근처에서는 딱 맞춰 준다.
+fn percent_of(width: i32, dpi: u32) -> u32 {
+    let size = width as f32 * 100.0 * 96.0 / (CARD.w * dpi as f32);
+    let size = if (size - 100.0).abs() < 3.0 { 100.0 } else { size.round() };
+    (size as u32).clamp(*WIDGET_SIZE.start(), *WIDGET_SIZE.end())
+}
+
+/// 크기를 `size` 로 바꾼 카드의 왼쪽 위. 화면 가운데 쪽으로 커지게 위나 아래 한쪽을 그대로 두고, 가로는 `right` 면 오른쪽 끝을 지킨다.
+fn resized(card: &RECT, (w, h): (i32, i32), area: &RECT, right: bool) -> (i32, i32) {
+    let low = card.top + card.bottom > area.top + area.bottom;
+    (if right { card.right - w } else { card.left }, if low { card.bottom - h } else { card.top })
 }
 
 /// 화면 가장자리에서 `gap` 만큼 안쪽으로 맞춘다
@@ -270,8 +307,7 @@ impl App {
         self.changed();
         self.show_widget();
         self.pulse();
-        // 이 창이 위젯을 가리는 자리에 있으면 비킨다
-        let _ = unsafe { PostMessageW(self.hwnd, WM_APP_ROOM, WPARAM(0), LPARAM(0)) };
+        self.ask_room();
     }
 
     /// 사용자가 둔 자리와 그 화면. 옮긴 적이 없으면 첫 화면의 오른쪽 아래다.
@@ -293,11 +329,44 @@ impl App {
         }
     }
 
+    /// 화면 배율에 사용자가 고른 크기를 곱한 것. 위젯은 모두 이 배율로 그린다.
+    fn widget_dpi(&self, m: HMONITOR) -> u32 {
+        (dpi_at(m) * self.s.widget_size + 50) / 100
+    }
+
+    /// `card` 자리에 있던 위젯의 크기를 바꾼다
+    fn size_widget(&mut self, size: u32, card: RECT, right: bool) {
+        let m = self.widget.monitor();
+        self.s.widget_size = size;
+        let px = |v: f32| (v * self.widget_dpi(m) as f32 / 96.0).round() as i32;
+        let at = resized(&card, (px(CARD.w), px(CARD.h)), &screen(m).1, right);
+        self.put_widget(at, m);
+    }
+
+    /// 메뉴에서 크기를 골랐을 때
+    pub fn choose_size(&mut self, size: u32) {
+        if self.widget.shown {
+            let (card, area) = (self.widget.card(), screen(self.widget.monitor()).1);
+            self.size_widget(size, card, card.left + card.right > area.left + area.right);
+            // 옮긴 적이 없으면 화면 구석에 그대로 둔다
+            self.s.widget_at = self.s.widget_at.map(|_| self.widget.at);
+            self.ask_room();
+        }
+        self.s.widget_size = size;
+        self.changed();
+    }
+
+    /// 창이 위젯을 가리는 자리에 있으면 비키게 한다
+    fn ask_room(&self) {
+        let _ = unsafe { PostMessageW(self.hwnd, WM_APP_ROOM, WPARAM(0), LPARAM(0)) };
+    }
+
     /// 그 화면 안에서 `at` 에 가장 가까운 곳에 놓는다
     fn put_widget(&mut self, at: (i32, i32), m: HMONITOR) {
+        let (dpi, gap) = (self.widget_dpi(m), (GAP * dpi_at(m) as f32 / 96.0).round() as i32);
         let w = &mut self.widget;
-        let resized = std::mem::replace(&mut w.dpi, dpi_at(m)) != w.dpi;
-        let at = keep_in(at, (w.px(CARD.w), w.px(CARD.h)), &screen(m).1, w.px(GAP));
+        let resized = std::mem::replace(&mut w.dpi, dpi) != dpi;
+        let at = keep_in(at, (w.px(CARD.w), w.px(CARD.h)), &screen(m).1, gap);
         let moved = std::mem::replace(&mut w.at, at) != at;
         if resized {
             w.shaded = false;
@@ -328,8 +397,13 @@ impl App {
         }
         let w = &mut self.widget;
         let (x, y) = w.point(at);
-        w.press =
-            Some(Press { part: part(x, y), from: to_screen(w.hwnd, at), grip: (x - CARD.x, y - CARD.y), moved: false });
+        w.press = Some(Press {
+            part: part(x, y),
+            from: to_screen(w.hwnd, at),
+            grip: (x - CARD.x, y - CARD.y),
+            card: w.card(),
+            moved: false,
+        });
         unsafe { SetCapture(w.hwnd) };
         self.animate();
     }
@@ -352,10 +426,19 @@ impl App {
                 return; // 살짝 흔들린 클릭을 끌기로 보지 않는다
             }
             p.moved = true;
-            unsafe { SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default()) };
+            if !p.part.is_edge() {
+                unsafe { SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default()) };
+            }
+        }
+        if p.part.is_edge() {
+            // 끄는 가장자리가 마우스를 따라오고 반대쪽은 그대로 있는다
+            let (card, left) = (p.card, p.part == Part::Left);
+            let by = if left { p.from.0 - x } else { x - p.from.0 };
+            let size = percent_of(card.right - card.left + by, dpi_at(w.monitor()));
+            return self.size_widget(size, card, left);
         }
         let (m, grip) = (monitor_at(x, y), p.grip);
-        let z = dpi_at(m) as f32 / 96.0;
+        let z = self.widget_dpi(m) as f32 / 96.0;
         self.put_widget((x - (grip.0 * z) as i32, y - (grip.1 * z) as i32), m);
     }
 
@@ -366,6 +449,9 @@ impl App {
         if p.moved {
             self.s.widget_at = Some(w.at);
             self.changed();
+            if p.part.is_edge() {
+                self.ask_room();
+            }
             return None;
         }
         let same = at.map(|at| w.point(at)).is_some_and(|(x, y)| BODY.has(x, y) && part(x, y) == p.part);
@@ -393,6 +479,7 @@ impl App {
         let (top, line) = self.marks(&TANK);
         let face = Face {
             percent: self.mem.percent.round() as i64,
+            cpu: self.cpu_line(),
             line: self.widget_line(),
             threshold: self.s.rules.threshold,
             over: top < line,
@@ -446,7 +533,8 @@ impl App {
     fn draw_card(&self, g: &Gfx) -> Result<()> {
         let (water, dry) = (&self.widget.water, self.dry());
         let n = format!("{:.0}", self.mem.percent);
-        let words = Words { unit: 18.0 + g.width(&n, Font::Big), n, line: self.widget_line() };
+        let unit = 18.0 + g.width(&n, Font::Big);
+        let words = Words { n, unit, cpu: self.cpu_line(), line: self.widget_line() };
         // 기준선과 테두리는 오리 뒤로 지나가고, 물은 오리 앞을 가린다
         self.draw_sky(g, &TANK, water)?;
         self.draw_lines(g, dry, &words);
@@ -469,9 +557,10 @@ impl App {
     }
 
     fn draw_words(&self, g: &Gfx, ink: Color, words: &Words) {
-        g.text(&words.n, rect(16.0, CARD.y + 12.0, 90.0, 40.0), Font::Big, Align::Left, ink);
-        g.text("%", rect(words.unit, CARD.y + 21.0, 30.0, 26.0), Font::BigUnit, Align::Left, ink);
-        g.text(&words.line, rect(17.0, CARD.y + 53.0, 130.0, 18.0), Font::Tiny, Align::Left, alpha(ink, 0.9));
+        g.text(&words.n, rect(16.0, CARD.y + 7.0, 90.0, 40.0), Font::Big, Align::Left, ink);
+        g.text("%", rect(words.unit, CARD.y + 16.0, 30.0, 26.0), Font::BigUnit, Align::Left, ink);
+        g.text(&words.cpu, rect(17.0, CARD.y + 43.0, 130.0, 18.0), Font::Tiny, Align::Left, alpha(ink, 0.9));
+        g.text(&words.line, rect(17.0, CARD.y + 59.0, 130.0, 18.0), Font::Tiny, Align::Left, alpha(ink, 0.9));
 
         if self.widget.hover.is_some() {
             let hot = self.widget.hover == Some(Part::Hide);
@@ -480,13 +569,26 @@ impl App {
             g.line((x - 3.4, y - 3.4), (x + 3.4, y + 3.4), 1.4, ink);
             g.line((x - 3.4, y + 3.4), (x + 3.4, y - 3.4), 1.4, ink);
         }
+        // 끌어서 크기를 바꿀 수 있는 양옆 손잡이
+        if let Some(over) = self.widget.hover {
+            let y = CARD.y + CARD.h / 2.0;
+            for (edge, x) in [(Part::Left, 5.0), (Part::Right, CARD.w - 5.0)] {
+                g.line((x, y - 8.0), (x, y + 8.0), 2.2, alpha(ink, if over == edge { 1.0 } else { 0.35 }));
+            }
+        }
     }
 
-    /// 숫자 아래의 한 줄. 단추에 마우스를 올리면 그 단추가 하는 일을 알려 준다.
+    fn cpu_line(&self) -> String {
+        self.cpu.percent.map_or("CPU …".into(), |p| format!("CPU {p:.0}%"))
+    }
+
+    /// 맨 아래의 한 줄. 단추에 마우스를 올리면 그 단추가 하는 일을 알려 준다.
     fn widget_line(&self) -> String {
         let now = sys::awake_ms();
         match (self.widget.hover, &self.last, &self.watch, &self.stopped_at) {
+            _ if self.widget.resizing() => format!("크기 {}%", self.s.widget_size),
             (Some(Part::Hide), ..) => "위젯 숨기기".into(),
+            (Some(Part::Left | Part::Right), ..) => "끌어서 크기 조절".into(),
             _ if self.boosting => "부스트하는 중…".into(),
             (Some(Part::Boost), ..) => "지금 부스트".into(),
             (_, Some((_, o)), ..) if now.saturating_sub(self.boosted_at) < FRESH => match o.error {
@@ -603,6 +705,17 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             track_leave(hwnd);
             app(|a| a.move_widget(point(l)));
         }
+        WM_SETCURSOR => {
+            let mut p = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut p) };
+            let edge = app(|a| {
+                let (x, y) = a.widget.point(to_client(hwnd, (p.x, p.y)));
+                part(x, y).is_edge()
+            });
+            let id = if edge == Some(true) { IDC_SIZEWE } else { IDC_HAND };
+            unsafe { SetCursor(LoadCursorW(None, id).unwrap_or_default()) };
+            return LRESULT(1);
+        }
         WM_MOUSELEAVE => {
             app(|a| {
                 a.widget.hover = None;
@@ -617,7 +730,7 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let part = app(|a| a.release_widget(Some(point(l)))).flatten();
             let _ = unsafe { ReleaseCapture() };
             match part {
-                Some(Part::Card) => {
+                Some(Part::Card | Part::Left | Part::Right) => {
                     if let Some(main) = app(|a| a.hwnd) {
                         toggle(main);
                     }
@@ -694,11 +807,32 @@ mod tests {
     }
 
     #[test]
+    fn 크기를_바꿔도_한쪽은_그대로다() {
+        // 오른쪽 아래에 있으면 왼쪽 위로, 왼쪽 위에 있으면 오른쪽 아래로 커진다
+        assert_eq!(resized(&card(2352, 1296), (294, 126), &AREA, true), (2254, 1254));
+        assert_eq!(resized(&card(12, 12), (294, 126), &AREA, false), (12, 12));
+        assert_eq!(resized(&resized_card((2254, 1254), (294, 126)), (196, 84), &AREA, true), (2352, 1296));
+        // 배율 150% 화면에서 294픽셀이면 원래 크기다
+        assert_eq!(
+            [(294, 144), (300, 144), (441, 144), (1, 96), (9999, 96), (-50, 96)].map(|(w, d)| percent_of(w, d)),
+            [100, 100, 150, 70, 200, 70]
+        );
+    }
+
+    fn resized_card((x, y): (i32, i32), (w, h): (i32, i32)) -> RECT {
+        RECT { left: x, top: y, right: x + w, bottom: y + h }
+    }
+
+    #[test]
     fn 단추는_자기_자리에서만_눌린다() {
         assert_eq!(part(BUTTON.0, BUTTON.1), Part::Boost);
         assert_eq!(part(HIDE.0, HIDE.1), Part::Hide);
-        for (x, y) in [(30.0, 40.0), (100.0, 90.0), (130.0, 60.0), (190.0, 96.0)] {
+        for (x, y) in [(30.0, 40.0), (100.0, 90.0), (130.0, 60.0), (186.0, 96.0)] {
             assert_eq!(part(x, y), Part::Card, "{x},{y}");
+        }
+        for y in [20.0, 58.0, 96.0] {
+            assert_eq!(part(2.0, y), Part::Left);
+            assert_ne!(part(194.0, y), Part::Card);
         }
     }
 }

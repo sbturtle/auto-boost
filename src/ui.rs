@@ -11,7 +11,7 @@ use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
 use crate::record::{self, By, Recorder};
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
-use crate::settings::Settings;
+use crate::settings::{Settings, WIDGET_SIZE};
 use crate::sys::{self, Cpu, Memory};
 use crate::tray::{icon, Tray};
 use crate::update::{self, Found, Version};
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use view::{pop_at, H, PERCENT, TANK_END, W};
 use water::{near, Stir, Water};
 use widget::{beside, overlap, Widget};
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -52,6 +52,9 @@ const SAVE: usize = 5; // 설정 저장(연속 변경은 한 번으로 모은다
 const TRAY: usize = 6; // 트레이 등록 재시도
 const UPDATE: usize = 7; // 새 버전 확인
 const TIDY: usize = 8; // 오래된 앱 기록 지우기
+
+/// 메뉴에서 위젯 크기를 고르는 번호. 여기부터 하나씩 늘어난다.
+const SIZE_ID: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ctl {
@@ -490,7 +493,9 @@ impl App {
     /// 메모리를 다시 재고 트레이와 화면에 알린다
     fn measure(&mut self) {
         self.mem = sys::memory();
-        self.cpu.measure();
+        // 위젯만 떠 있을 때는 3초마다 잰다. 구석에서 숫자가 1초마다 바뀌면 눈에 거슬린다.
+        let calm = !self.open() && self.cpu.percent.is_some();
+        self.cpu.measure(if calm { 2_800 } else { 800 });
         self.look_again();
         self.refresh_tray();
         self.animate();
@@ -1016,7 +1021,7 @@ fn show(hwnd: HWND, from_widget: bool) {
         }
         app(|a| {
             a.mem = sys::memory();
-            a.cpu.measure();
+            a.cpu.measure(800);
             a.weigh_temp();
             a.autostart = sys::autostart();
             if !was_open {
@@ -1079,18 +1084,25 @@ fn size(dpi: u32) -> (i32, i32) {
 
 /// 트레이 아이콘이나 위젯(`from`)을 오른쪽 단추로 눌렀을 때
 fn menu(hwnd: HWND, from: HWND) {
-    let Some((on, busy, widget, false)) =
-        app(|a| (a.watch.is_some(), a.boosting, a.s.widget, a.update == Update::Switching))
-    else {
+    let Some((on, busy, widget, size, false)) = app(|a| {
+        let now = a.update == Update::Switching;
+        (a.watch.is_some(), a.boosting, a.s.widget, a.s.widget_size, now)
+    }) else {
         return;
     };
     unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
+        let (Ok(m), Ok(sizes)) = (CreatePopupMenu(), CreatePopupMenu()) else { return };
+        for (i, (name, percent)) in widget::SIZES.into_iter().enumerate() {
+            let mark = if percent == size { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(sizes, mark, SIZE_ID + i, &HSTRING::from(format!("{name}\t{percent}%")));
+        }
         let _ = AppendMenuW(m, MF_STRING, 1, if on { w!("끄기") } else { w!("켜기") });
         let _ = AppendMenuW(m, if busy { MF_GRAYED } else { MF_STRING }, 2, w!("지금 부스트"));
         let _ = AppendMenuW(m, MF_STRING, 3, w!("설정 열기"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, if widget { MF_CHECKED } else { MF_STRING }, 5, w!("작은 위젯 보이기"));
+        let _ =
+            AppendMenuW(m, MF_POPUP | if widget { MF_STRING } else { MF_GRAYED }, sizes.0 as usize, w!("위젯 크기"));
         let _ = AppendMenuW(m, MF_STRING, 4, w!("프로그램 끝내기"));
         let _ = SetMenuDefaultItem(m, 3, 0);
         let mut p = POINT::default();
@@ -1119,6 +1131,9 @@ fn menu(hwnd: HWND, from: HWND) {
             }
             5 => {
                 app(|a| a.set_widget(!widget));
+            }
+            id if id as usize >= SIZE_ID => {
+                app(|a| a.choose_size(widget::SIZES[id as usize - SIZE_ID].1));
             }
             _ => {
                 app(|a| a.switch_if_idle());

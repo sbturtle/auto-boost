@@ -3,7 +3,11 @@
 use crate::boost::Method;
 use crate::hooks;
 use crate::rules::{Field, Rules};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
+
+/// 위젯을 줄이고 키울 수 있는 크기(%)
+pub const WIDGET_SIZE: RangeInclusive<u32> = 70..=200;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Settings {
@@ -19,6 +23,8 @@ pub struct Settings {
     pub record: bool,
     /// 사용자가 위젯을 옮겨 둔 자리(화면 픽셀). 옮긴 적이 없으면 없다.
     pub widget_at: Option<(i32, i32)>,
+    /// 위젯의 크기(%)
+    pub widget_size: u32,
 }
 
 impl Default for Settings {
@@ -31,6 +37,7 @@ impl Default for Settings {
             widget: false,
             record: false,
             widget_at: None,
+            widget_size: 100,
         }
     }
 }
@@ -57,10 +64,10 @@ impl Settings {
     fn format(&self) -> String {
         let r = &self.rules;
         let mut s = format!(
-            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nrecord={}\n",
+            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\nrecord={}\n",
             self.on, r.threshold, r.every, r.slow_on, r.slow_after, r.slow_every, r.stop_on, r.stop_after,
             if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update, self.widget,
-            self.record,
+            self.widget_size, self.record,
         );
         if let Some((x, y)) = self.widget_at {
             s += &format!("widget_at={x},{y}\n");
@@ -99,6 +106,9 @@ impl Settings {
             if k == "method" {
                 s.method = if v == "pc-manager" { Method::PcManager } else { Method::Quiet };
             }
+            if let ("widget_size", Ok(n)) = (k, v.parse::<u32>()) {
+                s.widget_size = n.clamp(*WIDGET_SIZE.start(), *WIDGET_SIZE.end());
+            }
             if k == "widget_at" {
                 s.widget_at =
                     v.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
@@ -131,6 +141,7 @@ mod tests {
             widget: true,
             record: true,
             widget_at: Some((-2100, 40)), // 왼쪽 모니터는 좌표가 음수다
+            widget_size: 135,
         };
         assert_eq!(Settings::parse(&s.format()), s);
         s.widget_at = None;
@@ -144,6 +155,9 @@ mod tests {
         assert_eq!(Settings::parse("쓰레기\n=\nthreshold=abc\non=maybe\nmethod=?\n"), Settings::default());
         let s = Settings::parse("threshold=300\nevery=0\r\nslow_every=99999\r\non = true\r\n");
         assert_eq!((s.rules.threshold, s.rules.every, s.rules.slow_every, s.on), (95, 1, 240, true));
+        for (text, want) in [("5", 70), ("99999", 200), ("-3", 100), ("크게", 100), ("", 100)] {
+            assert_eq!(Settings::parse(&format!("widget_size={text}")).widget_size, want, "{text}");
+        }
         for bad in ["widget_at=", "widget_at=3", "widget_at=a,b", "widget_at=1,2,3", "widget_at=99999999999,0"] {
             assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
         }
