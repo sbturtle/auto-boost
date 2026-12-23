@@ -23,6 +23,8 @@ pub struct Settings {
     pub record: bool,
     /// 사용자가 위젯을 옮겨 둔 자리(화면 픽셀). 옮긴 적이 없으면 없다.
     pub widget_at: Option<(i32, i32)>,
+    /// 그 자리가 있는 모니터. 모니터를 떼었는지 알아볼 때 쓴다. 예전 버전이 적은 설정에는 없다.
+    pub widget_screen: Option<u32>,
     /// 위젯의 크기(%)
     pub widget_size: u32,
 }
@@ -37,6 +39,7 @@ impl Default for Settings {
             widget: false,
             record: false,
             widget_at: None,
+            widget_screen: None,
             widget_size: 100,
         }
     }
@@ -71,6 +74,9 @@ impl Settings {
         );
         if let Some((x, y)) = self.widget_at {
             s += &format!("widget_at={x},{y}\n");
+            if let Some(id) = self.widget_screen {
+                s += &format!("widget_screen={id:08x}\n");
+            }
         }
         s
     }
@@ -109,6 +115,9 @@ impl Settings {
             if let ("widget_size", Ok(n)) = (k, v.parse::<u32>()) {
                 s.widget_size = n.clamp(*WIDGET_SIZE.start(), *WIDGET_SIZE.end());
             }
+            if k == "widget_screen" {
+                s.widget_screen = u32::from_str_radix(v, 16).ok();
+            }
             if k == "widget_at" {
                 s.widget_at =
                     v.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
@@ -141,8 +150,11 @@ mod tests {
             widget: true,
             record: true,
             widget_at: Some((-2100, 40)), // 왼쪽 모니터는 좌표가 음수다
+            widget_screen: Some(0x00C0FFEE),
             widget_size: 135,
         };
+        assert_eq!(Settings::parse(&s.format()), s);
+        s.widget_screen = None;
         assert_eq!(Settings::parse(&s.format()), s);
         s.widget_at = None;
         assert_eq!(Settings::parse(&s.format()), s);
@@ -159,6 +171,9 @@ mod tests {
             assert_eq!(Settings::parse(&format!("widget_size={text}")).widget_size, want, "{text}");
         }
         for bad in ["widget_at=", "widget_at=3", "widget_at=a,b", "widget_at=1,2,3", "widget_at=99999999999,0"] {
+            assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
+        }
+        for bad in ["widget_screen=", "widget_screen=화면", "widget_screen=123456789"] {
             assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
         }
     }

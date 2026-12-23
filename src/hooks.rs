@@ -77,6 +77,10 @@ mod on {
         let [left, top, right, bottom] = n[..] else { return None };
         Some(RECT { left, top, right, bottom })
     }
+    /// 어느 모니터에 있는 것으로 할지
+    pub fn monitor() -> Option<u32> {
+        fs::read_to_string(dir()?.join("monitor")).ok()?.trim().parse().ok()
+    }
     /// 위젯은 투명한 창이라 밖에서 화면을 읽을 수 없다. `pictures` 파일이 있으면 그린 그림을 그대로 적어 둔다(너비, 높이, 픽셀).
     pub fn picture(name: &str, of: Option<&Buffer>) {
         let (Some(d), Some(of)) = (dir().filter(|d| d.join("pictures").exists()), of) else { return };
@@ -155,6 +159,9 @@ mod on {
         true
     }
     pub fn screen() -> Option<RECT> {
+        None
+    }
+    pub fn monitor() -> Option<u32> {
         None
     }
     pub fn picture(_: &str, _: Option<&Buffer>) {}
