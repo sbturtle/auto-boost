@@ -3,7 +3,10 @@
 
 #[cfg(feature = "test-hooks")]
 mod on {
+    use crate::gfx::Buffer;
     use std::{fs, io::Write, path::PathBuf, time::Duration};
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GdiFlush, GetObjectW, DIBSECTION};
 
     fn dir() -> Option<PathBuf> {
         std::env::var_os("AUTOBOOST_TEST").map(PathBuf::from)
@@ -28,6 +31,14 @@ mod on {
     pub fn front() -> Option<bool> {
         Some(dir()?.join("front").exists())
     }
+    /// Windows 설정에서 애니메이션을 끈 것처럼 움직인다
+    pub fn still() -> bool {
+        dir().is_some_and(|d| d.join("still").exists())
+    }
+    /// 화면이 잠겨서 위젯을 내보내지 못한 것으로 친다
+    pub fn locked() -> bool {
+        dir().is_some_and(|d| d.join("locked").exists())
+    }
     /// 시험하는 동안 사용자가 누른 Shift 에 흔들리지 않게 `shift` 파일이 있는지만 본다
     pub fn shift() -> Option<bool> {
         Some(dir()?.join("shift").exists())
@@ -39,6 +50,29 @@ mod on {
     /// 시험을 동시에 여러 개 돌릴 수 있게 한다
     pub fn many() -> bool {
         dir().is_some()
+    }
+    /// 시험 창이 사용자의 화면에 나오지 않게, 화면 밖의 한 곳(왼쪽 위 오른쪽 아래)을 모니터로 여긴다
+    pub fn screen() -> Option<RECT> {
+        let text = fs::read_to_string(dir()?.join("screen")).ok()?;
+        let n: Vec<i32> = text.split_whitespace().map(|n| n.parse().ok()).collect::<Option<_>>()?;
+        let [left, top, right, bottom] = n[..] else { return None };
+        Some(RECT { left, top, right, bottom })
+    }
+    /// 위젯은 투명한 창이라 밖에서 화면을 읽을 수 없다. `pictures` 파일이 있으면 그린 그림을 그대로 적어 둔다(너비, 높이, 픽셀).
+    pub fn picture(name: &str, of: Option<&Buffer>) {
+        let (Some(d), Some(of)) = (dir().filter(|d| d.join("pictures").exists()), of) else { return };
+        let mut s = DIBSECTION::default();
+        unsafe {
+            let _ = GdiFlush();
+            GetObjectW(of.bmp, size_of::<DIBSECTION>() as i32, Some(&mut s as *mut _ as _));
+        }
+        let b = &s.dsBm;
+        let pixels =
+            unsafe { std::slice::from_raw_parts(b.bmBits as *const u8, (b.bmWidthBytes * b.bmHeight) as usize) };
+        let head = [b.bmWidth.to_le_bytes(), b.bmHeight.to_le_bytes()].concat();
+        let new = d.join(format!("{name}.new"));
+        let _ = fs::write(&new, [&head, pixels].concat());
+        let _ = fs::rename(new, d.join(format!("{name}.bgra")));
     }
     /// 누를 수 있는 것들의 자리를 적어 둔다. 배치가 바뀌어도 시험이 이름으로 찾아 누를 수 있다.
     pub fn areas(list: impl FnOnce() -> Vec<(String, crate::gfx::Rect)>) {
@@ -56,6 +90,9 @@ mod on {
 
 #[cfg(not(feature = "test-hooks"))]
 mod on {
+    use crate::gfx::Buffer;
+    use windows::Win32::Foundation::RECT;
+
     pub fn memory() -> Option<f64> {
         None
     }
@@ -71,6 +108,12 @@ mod on {
     pub fn front() -> Option<bool> {
         None
     }
+    pub fn still() -> bool {
+        false
+    }
+    pub fn locked() -> bool {
+        false
+    }
     pub fn shift() -> Option<bool> {
         None
     }
@@ -80,6 +123,10 @@ mod on {
     pub fn many() -> bool {
         false
     }
+    pub fn screen() -> Option<RECT> {
+        None
+    }
+    pub fn picture(_: &str, _: Option<&Buffer>) {}
     pub fn areas(_: impl FnOnce() -> Vec<(String, crate::gfx::Rect)>) {}
     pub fn log(_: &str) {}
 }

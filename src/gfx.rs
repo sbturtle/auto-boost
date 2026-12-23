@@ -1,16 +1,19 @@
 //! Direct2D 그리기 도우미. 좌표는 모두 배율 100% 기준이고 실제 배율은 `paint` 가 맞춘다.
 //! 소프트웨어 렌더러를 써서 그래픽 드라이버를 불러오지 않는다(메모리 절약).
 
+use crate::hooks;
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
+use std::ptr;
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 // ---------------------------------------------------------------- 색과 좌표
 
@@ -95,10 +98,14 @@ pub enum Font {
     Small,
     /// 보조 설명 중 힘을 주는 것
     Label,
+    /// 위젯의 사용률과 % 기호, 그 아래 한 줄
+    Big,
+    BigUnit,
+    Tiny,
 }
 
 /// 굵기, 크기, 글자 사이
-const STYLES: [(i32, f32, f32); 7] = [
+const STYLES: [(i32, f32, f32); 10] = [
     (700, 84.0, -3.4),
     (600, 34.0, 0.0),
     (700, 17.0, -0.2),
@@ -106,6 +113,9 @@ const STYLES: [(i32, f32, f32); 7] = [
     (500, 15.0, 0.0),
     (500, 13.0, 0.0),
     (600, 13.0, 0.0),
+    (700, 34.0, -1.2),
+    (600, 17.0, 0.0),
+    (600, 12.5, -0.1),
 ];
 
 #[derive(Clone, Copy)]
@@ -116,20 +126,31 @@ pub enum Align {
 
 // ---------------------------------------------------------------- 그리기
 
-/// 미리 그려 두는 메모리 화면
-struct Buffer {
+/// 미리 그려 두는 메모리 화면. 창마다 하나씩 가진다.
+pub struct Buffer {
     dc: HDC,
-    bmp: HBITMAP,
+    pub bmp: HBITMAP,
     old: HGDIOBJ,
     size: (i32, i32),
 }
 
 impl Buffer {
-    fn new(like: HDC, size: (i32, i32)) -> Self {
+    fn new(size: (i32, i32)) -> Result<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.0,
+                biHeight: -size.1, // 위에서부터 차례로
+                biPlanes: 1,
+                biBitCount: 32, // 투명도까지 담는다
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         unsafe {
-            let dc = CreateCompatibleDC(like);
-            let bmp = CreateCompatibleBitmap(like, size.0, size.1);
-            Buffer { dc, bmp, old: SelectObject(dc, bmp), size }
+            let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut ptr::null_mut(), None, 0)?;
+            let dc = CreateCompatibleDC(None);
+            Ok(Buffer { dc, bmp, old: SelectObject(dc, bmp), size })
         }
     }
 }
@@ -144,7 +165,7 @@ impl Drop for Buffer {
     }
 }
 
-pub struct Path(ID2D1PathGeometry);
+pub struct Path(ID2D1Geometry);
 
 pub struct Gfx {
     d2d: ID2D1Factory,
@@ -156,7 +177,6 @@ pub struct Gfx {
     loader: IDWriteInMemoryFontFileLoader,
     fonts: Vec<IDWriteTextFormat>,
     tabular: IDWriteTypography,
-    buffer: Option<Buffer>,
     /// 이번에 다시 그리는 곳
     dirty: Cell<Rect>,
 }
@@ -175,7 +195,7 @@ impl Gfx {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
                 // 배율은 paint 에서 직접 곱한다
                 dpiX: 96.0,
@@ -242,16 +262,33 @@ impl Gfx {
                 DWRITE_GRID_FIT_MODE_DEFAULT,
             )?);
             let dirty = Cell::new(rect(0.0, 0.0, 0.0, 0.0));
-            Ok(Gfx { d2d, target, brush, round, dashed, write, loader, fonts, tabular, buffer: None, dirty })
+            Ok(Gfx { d2d, target, brush, round, dashed, write, loader, fonts, tabular, dirty })
+        }
+    }
+
+    /// `buffer` 의 `dirty` 부분만 그린다
+    fn render(&self, buffer: &Buffer, dirty: RECT, dpi: u32, draw: impl FnOnce(&Gfx) -> Result<()>) -> Result<()> {
+        let (w, h) = (dirty.right - dirty.left, dirty.bottom - dirty.top);
+        let z = dpi as f32 / 96.0;
+        let (x, y) = (dirty.left as f32, dirty.top as f32);
+        self.dirty.set(rect(x / z, y / z, w as f32 / z, h as f32 / z));
+        unsafe {
+            self.target.BindDC(buffer.dc, &dirty)?;
+            // 옮기는 거리는 화면 픽셀 단위의 정수로 둔다. 배율을 곱하면 끝자리가 달라져서 글자가 1픽셀씩 어긋난다.
+            self.target.SetTransform(&Matrix3x2 { M11: z, M12: 0.0, M21: 0.0, M22: z, M31: -x, M32: -y });
+            self.target.BeginDraw();
+            let drawn = draw(self);
+            self.target.EndDraw(None, None)?;
+            drawn
         }
     }
 
     /// 바뀐 곳(`dirty`)만 메모리에 그린 뒤 한 번에 옮긴다. 깜박이지 않고, 물결만 움직일 때 일이 훨씬 줄어든다.
     pub fn paint(
-        &mut self,
+        &self,
         to: HDC,
-        dirty: RECT,
-        size: (i32, i32),
+        buffer: &mut Option<Buffer>,
+        (dirty, size): (RECT, (i32, i32)),
         dpi: u32,
         draw: impl FnOnce(&Gfx) -> Result<()>,
     ) -> Result<()> {
@@ -259,23 +296,49 @@ impl Gfx {
         if w <= 0 || h <= 0 {
             return Ok(());
         }
-        if self.buffer.as_ref().map(|b| b.size) != Some(size) {
-            self.buffer = Some(Buffer::new(to, size));
-        }
-        let Some(dc) = self.buffer.as_ref().map(|b| b.dc) else { return Ok(()) };
-        let z = dpi as f32 / 96.0;
-        let (x, y) = (dirty.left as f32, dirty.top as f32);
-        self.dirty.set(rect(x / z, y / z, w as f32 / z, h as f32 / z));
-        unsafe {
-            self.target.BindDC(dc, &dirty)?;
-            // 옮기는 거리는 화면 픽셀 단위의 정수로 둔다. 배율을 곱하면 끝자리가 달라져서 글자가 1픽셀씩 어긋난다.
-            self.target.SetTransform(&Matrix3x2 { M11: z, M12: 0.0, M21: 0.0, M22: z, M31: -x, M32: -y });
-            self.target.BeginDraw();
-            let drawn = draw(self);
-            self.target.EndDraw(None, None)?;
-            drawn?;
-            BitBlt(to, dirty.left, dirty.top, w, h, dc, dirty.left, dirty.top, SRCCOPY)
-        }
+        let b = ready(buffer, size)?;
+        self.render(b, dirty, dpi, draw)?;
+        unsafe { BitBlt(to, dirty.left, dirty.top, w, h, b.dc, dirty.left, dirty.top, SRCCOPY) }
+    }
+
+    /// 투명한 곳이 있는 창을 통째로 그린다. 자리와 크기가 그림과 함께 바뀌어서 배율이 달라져도 깜박이지 않는다.
+    /// 화면이 잠겨 있으면 그려 놓고도 내보내지 못할 수 있다. 이때는 false.
+    pub fn float(
+        &self,
+        hwnd: HWND,
+        buffer: &mut Option<Buffer>,
+        (at, size): (POINT, (i32, i32)),
+        dpi: u32,
+        draw: impl FnOnce(&Gfx) -> Result<()>,
+    ) -> Result<bool> {
+        let b = ready(buffer, size)?;
+        self.render(b, RECT { left: 0, top: 0, right: size.0, bottom: size.1 }, dpi, |g| {
+            unsafe { g.target.Clear(None) };
+            draw(g)
+        })?;
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        let (cut, from) = (SIZE { cx: size.0, cy: size.1 }, POINT::default());
+        let sent = !hooks::locked()
+            && unsafe {
+                UpdateLayeredWindow(
+                    hwnd,
+                    None,
+                    Some(&at),
+                    Some(&cut),
+                    b.dc,
+                    Some(&from),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+            }
+            .is_ok();
+        Ok(sent)
     }
 
     /// 이번에 다시 그리는 곳에 걸치는지. 안 걸치면 그리지 않아도 된다.
@@ -341,7 +404,23 @@ impl Gfx {
                 sink.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
             }
             sink.Close()?;
-            Ok(Path(p))
+            Ok(Path(p.cast()?))
+        }
+    }
+
+    pub fn rounded(&self, r: Rect, radius: f32) -> Result<Path> {
+        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+        Ok(Path(unsafe { self.d2d.CreateRoundedRectangleGeometry(&rr) }?.cast()?))
+    }
+
+    /// 두 도형이 겹치는 곳. 그릴 때마다 층을 쌓아 자르는 것보다 훨씬 가볍다.
+    pub fn both(&self, a: &Path, b: &Path) -> Result<Path> {
+        unsafe {
+            let p = self.d2d.CreatePathGeometry()?;
+            let sink = p.Open()?;
+            a.0.CombineWithGeometry(&b.0, D2D1_COMBINE_MODE_INTERSECT, None, 0.05, &sink)?;
+            sink.Close()?;
+            Ok(Path(p.cast()?))
         }
     }
 
@@ -374,17 +453,11 @@ impl Gfx {
         Ok(())
     }
 
-    pub fn pour_rect(&self, r: Rect, radius: f32, stops: &[(f32, Color)]) -> Result<()> {
-        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
-        unsafe { self.target.FillRoundedRectangle(&rr, &self.fade(stops)?) };
-        Ok(())
-    }
-
     /// 도형 안쪽에만 그린다. 물에 잠긴 글자의 색을 바꾸는 데 쓴다.
-    pub fn inside(&self, p: &Path, draw: impl FnOnce()) -> Result<()> {
+    pub fn inside(&self, p: &Path, draw: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut layer = D2D1_LAYER_PARAMETERS {
             contentBounds: self.dirty.get().d2d(),
-            geometricMask: ManuallyDrop::new(Some(p.0.cast()?)),
+            geometricMask: ManuallyDrop::new(Some(p.0.clone())),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
             opacity: 1.0,
@@ -393,11 +466,11 @@ impl Gfx {
         };
         unsafe {
             self.target.PushLayer(&layer, None);
-            draw();
+            let drawn = draw();
             self.target.PopLayer();
             ManuallyDrop::drop(&mut layer.geometricMask);
+            drawn
         }
-        Ok(())
     }
 
     // --- 글자 ---
@@ -407,7 +480,7 @@ impl Gfx {
         let all = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
         unsafe {
             let l = self.write.CreateTextLayout(&wide, &self.fonts[font as usize], w, h)?;
-            if matches!(font, Font::Head) {
+            if matches!(font, Font::Head | Font::Tiny) {
                 l.SetTypography(&self.tabular, all)?;
             }
             l.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(0.0, STYLES[font as usize].2, 0.0, all)?;
@@ -438,13 +511,24 @@ impl Gfx {
     }
 }
 
+/// 크기가 맞는 메모리 화면. 처음이거나 창 크기가 바뀌었으면 새로 만든다.
+fn ready(slot: &mut Option<Buffer>, size: (i32, i32)) -> Result<&Buffer> {
+    if slot.as_ref().is_none_or(|b| b.size != size) {
+        *slot = None; // 새로 만들지 못했을 때 예전 크기의 그림을 쓰지 않게
+        *slot = Some(Buffer::new(size)?);
+    }
+    slot.as_ref().ok_or_else(windows::core::Error::empty)
+}
+
 #[cfg(test)]
 mod tests {
     /// 글꼴에 없는 글자를 문구에 넣으면 그 글자만 다른 글꼴로 나온다
     #[test]
     fn font_has_every_letter_on_screen() {
         let have = include_str!("../assets/font-glyphs.txt");
-        for source in [include_str!("ui.rs"), include_str!("ui/view.rs"), include_str!("boost.rs")] {
+        let sources =
+            [include_str!("ui.rs"), include_str!("ui/view.rs"), include_str!("ui/widget.rs"), include_str!("boost.rs")];
+        for source in sources {
             let code = source.lines().filter(|line| !line.trim_start().starts_with("//"));
             for c in code.flat_map(|line| line.split('"').skip(1).step_by(2)).flat_map(str::chars) {
                 assert!(have.contains(c), "{c:?} 가 글꼴에 없습니다. assets/make_font.py 를 다시 돌리세요.");

@@ -3,21 +3,21 @@
 //! 위쪽은 메모리를 물 높이로 보여 주는 수조, 아래쪽은 설정을 담은 판이다.
 
 use super::*;
-use crate::gfx::{alpha, mix, rect, rgb, Align, Color, Font, Gfx, Rect};
+use crate::gfx::{alpha, mix, rect, rgb, Align, Color, Font, Gfx, Path, Rect};
 
 // ---------------------------------------------------------------- 배치 (배율 100% 기준)
 
 pub const W: f32 = 392.0;
-pub const H: f32 = 680.0;
+pub const H: f32 = 720.0;
 const L: f32 = 24.0;
 const R: f32 = W - 24.0;
 
-/// 수조에서 사용률 100% 와 0% 의 높이. 0% 는 설정 판의 윗변이다.
-const FULL: f32 = 54.0;
+/// 설정 판의 윗변. 사용률 0% 의 물 높이이기도 하다.
 const SHEET: f32 = 262.0;
 const CURVE: f32 = 24.0;
 /// 물결이 움직일 때 다시 그려야 하는 곳의 아래쪽 끝
 pub const TANK_END: f32 = SHEET + CURVE;
+const TANK: Tank = Tank { area: rect(0.0, 0.0, W, TANK_END), round: 0.0, full: 54.0, zero: SHEET, scale: 1.0 };
 
 const ROW: f32 = 44.0;
 const TIMER: f32 = 350.0;
@@ -26,13 +26,13 @@ const CHIP_X: f32 = L + 30.0;
 const CHIP_W: f32 = 56.0;
 /// "동안 안 넘으면" 이 들어가는 두 값 사이
 const BETWEEN: f32 = 102.0;
-const OPTIONS: Rect = rect(16.0, 498.0, W - 32.0, 146.0);
+const OPTIONS: Rect = rect(16.0, 498.0, W - 32.0, 186.0);
 
 /// 사용률 1% 의 높이
-pub const PERCENT: f32 = (SHEET - FULL) / 100.0;
+pub const PERCENT: f32 = (TANK.zero - TANK.full) / 100.0;
 
 fn level_y(percent: f32) -> f32 {
-    SHEET - PERCENT * percent
+    TANK.y(percent)
 }
 
 fn row_mid(i: usize) -> f32 {
@@ -65,8 +65,9 @@ impl App {
             Ctl::Now => rect(R - 116.0, 286.0, 116.0, 42.0),
             Ctl::Quiet => rect(OPTIONS.x + OPTIONS.w - 190.0, OPTIONS.y + 12.0, 76.0, 34.0),
             Ctl::Manager => rect(OPTIONS.x + OPTIONS.w - 114.0, OPTIONS.y + 12.0, 102.0, 34.0),
-            Ctl::Autostart => switch(OPTIONS.y + 80.0, OPTIONS.x + OPTIONS.w - 16.0),
-            Ctl::Update => switch(OPTIONS.y + 120.0, OPTIONS.x + OPTIONS.w - 16.0),
+            Ctl::Widget => switch(OPTIONS.y + 80.0, OPTIONS.x + OPTIONS.w - 16.0),
+            Ctl::Autostart => switch(OPTIONS.y + 120.0, OPTIONS.x + OPTIONS.w - 16.0),
+            Ctl::Update => switch(OPTIONS.y + 160.0, OPTIONS.x + OPTIONS.w - 16.0),
             Ctl::Entry => pop,
             Ctl::Minus => rect(pop.x + 7.0, pop.y + 7.0, 38.0, 38.0),
             Ctl::Plus => rect(pop.x + pop.w - 45.0, pop.y + 7.0, 38.0, 38.0),
@@ -98,7 +99,7 @@ pub struct Theme {
     chip: Color,
     chip_hot: Color,
     chip_off: Color,
-    blue: Color,
+    pub blue: Color,
     blue_text: Color,
     /// 바탕 위에 떠 있는 것(조절 판, 고른 칸)
     float: Color,
@@ -115,7 +116,7 @@ pub struct Theme {
     dry_off: Color,
 }
 
-const WHITE: Color = rgb(0xFFFFFF);
+pub const WHITE: Color = rgb(0xFFFFFF);
 
 impl Theme {
     pub fn load() -> Self {
@@ -173,6 +174,110 @@ impl Theme {
     }
 }
 
+// ---------------------------------------------------------------- 수조
+
+/// 수조가 놓이는 자리. 창과 위젯이 같은 물을 크기만 달리해 그린다.
+pub struct Tank {
+    pub area: Rect,
+    /// 모서리의 둥근 정도
+    pub round: f32,
+    /// 사용률 100% 와 0% 의 높이
+    pub full: f32,
+    pub zero: f32,
+    /// 물결의 크기
+    pub scale: f32,
+}
+
+/// 수조의 색. 켜고 끌 때 회색과 파란색 사이를 오간다.
+struct Pool {
+    air: (Color, Color),
+    water: (Color, Color),
+    over: (Color, Color),
+}
+
+impl Tank {
+    pub const fn y(&self, percent: f32) -> f32 {
+        self.zero - (self.zero - self.full) * percent / 100.0
+    }
+
+    fn bottom(&self) -> f32 {
+        self.area.y + self.area.h
+    }
+
+    /// 물결 한 겹의 표면
+    fn crest(&self, water: &Water, back: bool) -> Vec<(f32, f32)> {
+        let (top, step) = (self.y(water.level), 4.0 * self.scale);
+        let count = (self.area.w / step) as usize + 1;
+        let x = (0..=count).map(|i| i as f32 * step);
+        x.map(|x| (x, top + water.wave(x / self.scale, back) * self.scale)).collect()
+    }
+
+    /// 물결의 표면에서 `to` 까지 채운 모양. 둥근 모서리 밖으로는 나가지 않는다.
+    fn fill(&self, g: &Gfx, crest: &[(f32, f32)], to: &[(f32, f32)]) -> Result<Path> {
+        self.cut(g, g.path(&[crest, to].concat(), true)?)
+    }
+
+    fn cut(&self, g: &Gfx, p: Path) -> Result<Path> {
+        if self.round > 0.0 {
+            g.both(&p, &g.rounded(self.area, self.round)?)
+        } else {
+            Ok(p)
+        }
+    }
+}
+
+impl App {
+    fn pool(&self) -> Pool {
+        let (t, lit) = (&self.theme, self.knobs[0]);
+        let two = |off: (Color, Color), on: (Color, Color)| (mix(off.0, on.0, lit), mix(off.1, on.1, lit));
+        Pool {
+            air: two(t.air_off, t.air),
+            water: two(t.water_off, t.water),
+            over: two((t.water_off.0, t.water_off.0), t.over),
+        }
+    }
+
+    /// 물 밖 글자 색
+    pub fn dry(&self) -> Color {
+        mix(self.theme.dry_off, self.theme.dry, self.knobs[0])
+    }
+
+    /// 사용률의 높이와 기준선의 높이. 색은 움직이는 중인 물 높이가 아니라 도착할 높이에 맞춘다.
+    /// 그래야 물결만 움직일 때 나머지를 그대로 둘 수 있다.
+    pub fn marks(&self, tank: &Tank) -> (f32, f32) {
+        (tank.y(self.mem.percent as f32), tank.y(self.s.rules.threshold as f32))
+    }
+
+    /// 하늘과, 뒤에 비치는 물결
+    pub fn draw_sky(&self, g: &Gfx, tank: &Tank, water: &Water) -> Result<()> {
+        let (p, (top, line), a) = (self.pool(), self.marks(tank), tank.area);
+        // 앞쪽 물에 가려지는 곳은 비워 둔다. 채우면 위젯의 둥근 모서리에 하늘색이 비친다.
+        let low = tank.bottom().min(tank.y(water.level) + water.reach() * tank.scale + 4.0);
+        let sky = tank.cut(g, g.rounded(rect(a.x, a.y, a.w, low - a.y), 0.0)?)?;
+        g.pour(&sky, &[(a.y, p.air.0), (tank.bottom(), p.air.1)])?;
+        let back = tank.fill(g, &tank.crest(water, true), &[(a.w + 4.0, low), (0.0, low)])?;
+        g.fill_path(&back, alpha(if top < line { p.over.0 } else { p.water.0 }, 0.4));
+        Ok(())
+    }
+
+    /// 앞쪽 물. 글자를 물에 잠긴 만큼만 희게 하는 데 쓰도록 물의 모양을 돌려준다.
+    pub fn draw_water(&self, g: &Gfx, tank: &Tank, water: &Water) -> Result<Path> {
+        let (p, (top, line), low) = (self.pool(), self.marks(tank), tank.bottom());
+        let crest = tank.crest(water, false);
+        let front = tank.fill(g, &crest, &[(tank.area.w + 4.0, low + 4.0), (0.0, low + 4.0)])?;
+        if top < line {
+            g.pour(&front, &[(top - 6.0, p.over.0), (line, p.over.1), (line, p.water.0), (low, p.water.1)])?;
+        } else {
+            g.pour(&front, &[(top - 6.0, p.water.0), (low, p.water.1)])?;
+        }
+        // 표면을 따라 반짝이는 선
+        let upper: Vec<_> = crest.iter().map(|&(x, y)| (x, y - 0.75)).collect();
+        let lower: Vec<_> = crest.iter().rev().map(|&(x, y)| (x, y + 0.75)).collect();
+        g.fill_path(&tank.fill(g, &upper, &lower)?, alpha(WHITE, 0.35));
+        Ok(front)
+    }
+}
+
 // ---------------------------------------------------------------- 그리기
 
 impl App {
@@ -199,53 +304,19 @@ impl App {
 
     /// 물결이 오르내리는 높이의 위아래 끝. 흐르기만 할 때는 여기만 다시 그린다.
     pub fn waves(&self) -> (f32, f32) {
-        let (y, size) = (level_y(self.level), self.swell * 3.2 * 1.8);
+        let (y, size) = (level_y(self.water.level), self.water.reach());
         (y - size - 6.0, y + size + 2.0)
     }
 
-    /// 물결 한 겹의 표면
-    fn crest(&self, back: bool) -> Vec<(f32, f32)> {
-        let (top, size, p) = (level_y(self.level), self.swell * 3.2, self.phase);
-        let wave = |x: f32| {
-            if back {
-                (x * 0.0165 - p * 0.8 + 2.4).sin() * size * 1.3 + (x * 0.031 + p * 0.6).sin() * size * 0.5 - 4.0
-            } else {
-                (x * 0.0185 + p).sin() * size + (x * 0.037 - p * 1.4 + 1.0).sin() * size * 0.45
-            }
-        };
-        (0..=99).map(|i| i as f32 * 4.0).map(|x| (x, top + wave(x))).collect()
-    }
-
     fn draw_tank(&self, g: &Gfx) -> Result<()> {
-        let t = &self.theme;
-        let lit = self.knobs[0]; // 켜고 끌 때 회색과 파란색 사이를 오간다
-        let two = |off: (Color, Color), on: (Color, Color)| (mix(off.0, on.0, lit), mix(off.1, on.1, lit));
-        let (air, water, over) =
-            (two(t.air_off, t.air), two(t.water_off, t.water), two((t.water_off.0, t.water_off.0), t.over));
-        g.pour_rect(rect(0.0, 0.0, W, TANK_END), 0.0, &[(0.0, air.0), (TANK_END, air.1)])?;
-
-        // 색은 움직이는 중인 높이가 아니라 도착할 높이에 맞춘다. 그래야 물결만 움직일 때 나머지를 그대로 둘 수 있다.
-        let (top, line) = (level_y(self.mem.percent as f32), level_y(self.s.rules.threshold as f32));
-        let spilled = top < line;
-        let body = |crest: &[(f32, f32)]| {
-            let bottom = [(W + 4.0, TANK_END + 4.0), (0.0, TANK_END + 4.0)];
-            g.path(&[crest, &bottom[..]].concat(), true)
-        };
-        let crest = self.crest(false);
-        let front = body(&crest)?;
-        g.fill_path(&body(&self.crest(true))?, alpha(if spilled { over.0 } else { water.0 }, 0.4));
-        if spilled {
-            g.pour(&front, &[(top - 6.0, over.0), (line, over.1), (line, water.0), (TANK_END, water.1)])?;
-        } else {
-            g.pour(&front, &[(top - 6.0, water.0), (TANK_END, water.1)])?;
-        }
-        g.trace(&g.path(&crest, false)?, 1.5, alpha(WHITE, 0.35));
-
+        self.draw_sky(g, &TANK, &self.water)?;
+        let front = self.draw_water(g, &TANK, &self.water)?;
         // 같은 글자를 물 밖 색으로 한 번, 물속 색으로 한 번 그려서 물에 잠긴 만큼만 흰색이 되게 한다
-        self.draw_labels(g, mix(t.dry_off, t.dry, lit), 0.75);
+        self.draw_labels(g, self.dry(), 0.75);
         g.inside(&front, || {
-            self.draw_bubbles(g, top);
+            self.draw_bubbles(g, level_y(self.mem.percent as f32));
             self.draw_labels(g, WHITE, 0.9);
+            Ok(())
         })?;
 
         self.draw_handle(g);
@@ -268,9 +339,9 @@ impl App {
             (56.0, 0.60, 2.5, 0.080),
         ];
         for (x, start, size, speed) in BUBBLES {
-            let up = (start + self.rise * speed).fract();
+            let up = (start + self.water.rise * speed).fract();
             let y = TANK_END + (top - TANK_END) * up;
-            let sway = (self.rise * 1.7 + x).sin() * 2.0;
+            let sway = (self.water.rise * 1.7 + x).sin() * 2.0;
             let fade = (up * 6.0).min((1.0 - up) * 4.0).min(1.0);
             g.dot((x + sway, y), size, alpha(WHITE, 0.13 * fade));
         }
@@ -527,11 +598,17 @@ impl App {
             g.text(name, a, Font::Label, Align::Center, color);
         }
 
-        g.text("Windows 켤 때 같이 시작", rect(x, OPTIONS.y + 65.0, 220.0, 30.0), Font::Body, Align::Left, t.text);
-        self.draw_switch(g, Ctl::Autostart, self.knobs[3]);
+        for (c, name, k) in [
+            (Ctl::Widget, "작은 위젯 보이기", self.knobs[5]),
+            (Ctl::Autostart, "Windows 켤 때 같이 시작", self.knobs[3]),
+        ] {
+            let y = self.area(c).y - 2.0;
+            g.text(name, rect(x, y, 220.0, 30.0), Font::Body, Align::Left, t.text);
+            self.draw_switch(g, c, k);
+        }
 
         let (name, now) = ("자동 업데이트", Version::current());
-        g.text(name, rect(x, OPTIONS.y + 105.0, 140.0, 30.0), Font::Body, Align::Left, t.text);
+        g.text(name, rect(x, OPTIONS.y + 145.0, 140.0, 30.0), Font::Body, Align::Left, t.text);
         let news = match self.update {
             Update::Latest => format!("{now} · 최신이에요"),
             Update::Failed => format!("{now} · 확인하지 못했어요"),
@@ -539,14 +616,15 @@ impl App {
             Update::Unknown | Update::Ready(_) | Update::Switching => now.to_string(),
         };
         let at = x + g.width(name, Font::Body) + 8.0;
-        g.text(&news, rect(at, OPTIONS.y + 105.0, 200.0, 31.0), Font::Small, Align::Left, t.sub);
+        g.text(&news, rect(at, OPTIONS.y + 145.0, 200.0, 31.0), Font::Small, Align::Left, t.sub);
         self.draw_switch(g, Ctl::Update, self.knobs[4]);
 
         let (foot, color) = match self.update {
             Update::Ready(new) => (format!("창을 닫으면 새 버전({new})으로 바뀌어요"), t.blue_text),
+            _ if self.s.widget => ("창을 닫으면 작은 위젯만 남아요".to_string(), t.sub),
             _ => ("창을 닫아도 트레이에서 계속 돌아요".to_string(), t.sub),
         };
-        g.text(&foot, rect(0.0, 650.0, W, 20.0), Font::Small, Align::Center, color);
+        g.text(&foot, rect(0.0, 690.0, W, 20.0), Font::Small, Align::Center, color);
     }
 
     fn draw_switch(&self, g: &Gfx, c: Ctl, k: f32) {
@@ -561,7 +639,7 @@ impl App {
 }
 
 /// 번개 표시. `at` 은 가운데, `size` 는 높이.
-fn bolt(g: &Gfx, at: (f32, f32), size: f32, c: Color) {
+pub fn bolt(g: &Gfx, at: (f32, f32), size: f32, c: Color) {
     const SHAPE: [(f32, f32); 6] =
         [(0.08, -0.5), (-0.34, 0.07), (-0.04, 0.07), (-0.1, 0.5), (0.34, -0.1), (0.04, -0.1)];
     let points = SHAPE.map(|(x, y)| (at.0 + x * size, at.1 + y * size));

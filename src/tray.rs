@@ -33,7 +33,7 @@ impl Tray {
     /// 바뀐 것이 있을 때만 갱신한다. 등록에 실패하면 false(작업 표시줄이 아직 준비되지 않은 경우).
     pub fn show(&mut self, on: bool, tip: String) -> bool {
         let now = Some((on, tip));
-        if self.added && self.shown == now {
+        if self.added && self.shown == now || crate::hooks::many() {
             return true;
         }
         self.shown = now;
