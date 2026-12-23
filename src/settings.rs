@@ -2,9 +2,10 @@
 
 use crate::boost::Method;
 use crate::hooks;
+use crate::pet::Pet;
 use crate::rules::{Field, Rules};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 위젯을 줄이고 키울 수 있는 크기(%)
 pub const WIDGET_SIZE: RangeInclusive<u32> = 70..=200;
@@ -27,6 +28,16 @@ pub struct Settings {
     pub widget_screen: Option<u32>,
     /// 위젯의 크기(%)
     pub widget_size: u32,
+    /// 위젯에 띄울 캐릭터와, 원래 색 대신 고른 색
+    pub pet: Pet,
+    pub tint: Option<u32>,
+}
+
+/// 쓰다가 끊겨도 기존 파일이 깨지지 않게 다른 이름으로 쓴 뒤 바꾼다
+pub fn write(p: &Path, data: &[u8]) -> bool {
+    let tmp = p.with_extension("tmp");
+    let _ = p.parent().map(std::fs::create_dir_all);
+    std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, p)).is_ok()
 }
 
 impl Default for Settings {
@@ -41,6 +52,8 @@ impl Default for Settings {
             widget_at: None,
             widget_screen: None,
             widget_size: 100,
+            pet: Pet::Duck,
+            tint: None,
         }
     }
 }
@@ -58,20 +71,20 @@ impl Settings {
     /// 저장했으면 true. 백신이나 백업 프로그램이 파일을 잠깐 붙잡고 있으면 실패할 수 있다.
     pub fn save(&self) -> bool {
         let Some(p) = path() else { return true };
-        let tmp = p.with_extension("tmp");
-        let _ = p.parent().map(std::fs::create_dir_all);
-        // 쓰다가 끊겨도 기존 설정이 깨지지 않게 다른 이름으로 쓴 뒤 바꾼다
-        std::fs::write(&tmp, self.format()).and_then(|_| std::fs::rename(&tmp, &p)).is_ok()
+        write(&p, self.format().as_bytes())
     }
 
     fn format(&self) -> String {
         let r = &self.rules;
         let mut s = format!(
-            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\nrecord={}\n",
+            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\npet={}\nrecord={}\n",
             self.on, r.threshold, r.every, r.slow_on, r.slow_after, r.slow_every, r.stop_on, r.stop_after,
             if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update, self.widget,
-            self.widget_size, self.record,
+            self.widget_size, self.pet.key(), self.record,
         );
+        if let Some(c) = self.tint {
+            s += &format!("pet_color={c:06x}\n");
+        }
         if let Some((x, y)) = self.widget_at {
             s += &format!("widget_at={x},{y}\n");
             if let Some(id) = self.widget_screen {
@@ -111,6 +124,12 @@ impl Settings {
             }
             if k == "method" {
                 s.method = if v == "pc-manager" { Method::PcManager } else { Method::Quiet };
+            }
+            if let ("pet", Some(p)) = (k, Pet::ALL.into_iter().find(|p| p.key() == v)) {
+                s.pet = p;
+            }
+            if k == "pet_color" {
+                s.tint = u32::from_str_radix(v, 16).ok().filter(|c| *c <= 0xFFFFFF);
             }
             if let ("widget_size", Ok(n)) = (k, v.parse::<u32>()) {
                 s.widget_size = n.clamp(*WIDGET_SIZE.start(), *WIDGET_SIZE.end());
@@ -152,6 +171,8 @@ mod tests {
             widget_at: Some((-2100, 40)), // 왼쪽 모니터는 좌표가 음수다
             widget_screen: Some(0x00C0FFEE),
             widget_size: 135,
+            pet: Pet::Whale,
+            tint: Some(0x00A0FF),
         };
         assert_eq!(Settings::parse(&s.format()), s);
         s.widget_screen = None;
@@ -169,6 +190,9 @@ mod tests {
         assert_eq!((s.rules.threshold, s.rules.every, s.rules.slow_every, s.on), (95, 1, 240, true));
         for (text, want) in [("5", 70), ("99999", 200), ("-3", 100), ("크게", 100), ("", 100)] {
             assert_eq!(Settings::parse(&format!("widget_size={text}")).widget_size, want, "{text}");
+        }
+        for bad in ["pet=dog", "pet=", "pet_color=", "pet_color=red", "pet_color=1000000", "pet_color=-1"] {
+            assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
         }
         for bad in ["widget_at=", "widget_at=3", "widget_at=a,b", "widget_at=1,2,3", "widget_at=99999999999,0"] {
             assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");

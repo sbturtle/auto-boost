@@ -5,6 +5,8 @@ mod apps;
 mod boost;
 mod gfx;
 mod hooks;
+mod pet;
+mod picture;
 mod record;
 mod remove;
 mod rules;

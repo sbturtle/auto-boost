@@ -1,6 +1,8 @@
 //! 창과 트레이 메뉴. 상태(App)는 창 스레드에서만 만지고, 정리 작업만 다른 스레드에서 돈다.
-//! 창의 배치와 그리기는 `ui/view.rs`, 앱 기록 화면은 `ui/page.rs`, 작은 위젯은 `ui/widget.rs` 에 있다.
+//! 창의 배치와 그리기는 `ui/view.rs`, 앱 기록 화면은 `ui/page.rs`, 작은 위젯은 `ui/widget.rs`,
+//! 위젯을 꾸미는 화면은 `ui/looks.rs` 에 있다.
 
+mod looks;
 mod page;
 mod view;
 mod water;
@@ -9,12 +11,15 @@ mod widget;
 use crate::boost::{self, Method, Outcome};
 use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
+use crate::pet::Pet;
+use crate::picture::{Picture, Taken};
 use crate::record::{self, By, Recorder};
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
 use crate::settings::{Settings, WIDGET_SIZE};
 use crate::sys::{self, Cpu, Memory};
 use crate::tray::{icon, Tray};
 use crate::update::{self, Found, Version};
+use looks::TINT_COUNT;
 use page::Page;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -35,13 +40,14 @@ use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub use view::{Theme, WHITE};
-pub use widget::{duck, monitor_at};
+pub use widget::monitor_at;
 
 pub const CLASS: PCWSTR = w!("AutoBoostWindow");
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_NEWS: u32 = WM_APP + 3;
 const WM_APP_ROOM: u32 = WM_APP + 4;
+const WM_APP_ASK: u32 = WM_APP + 5;
 
 // 타이머
 const TICK: usize = 1; // 창이나 위젯이 보일 때 1초마다 숫자 갱신
@@ -79,6 +85,12 @@ enum Ctl {
     Rank(By),
     Record,
     Erase,
+    /// 위젯 꾸미기 화면을 연다
+    Looks,
+    // 위젯 꾸미기 화면. 색과 크기는 몇 번째 칸인지로 적는다.
+    Pet(Pet),
+    Tint(usize),
+    Size(usize),
     // 값을 눌렀을 때 뜨는 조절 판
     Minus,
     Plus,
@@ -86,7 +98,7 @@ enum Ctl {
 }
 
 /// Tab 으로 옮겨 다니는 순서. 지금 화면에 없는 것은 `enabled` 가 걸러 낸다.
-const FOCUS: [Ctl; 22] = [
+const FOCUS: [Ctl; 23 + Pet::ALL.len() + TINT_COUNT + widget::SIZES.len()] = [
     Ctl::Power,
     Ctl::Value(Field::Threshold),
     Ctl::Records,
@@ -106,12 +118,41 @@ const FOCUS: [Ctl; 22] = [
     Ctl::Stop,
     Ctl::Quiet,
     Ctl::Manager,
+    Ctl::Pet(Pet::Duck),
+    Ctl::Pet(Pet::Penguin),
+    Ctl::Pet(Pet::Frog),
+    Ctl::Pet(Pet::Cat),
+    Ctl::Pet(Pet::Whale),
+    Ctl::Pet(Pet::Boat),
+    Ctl::Pet(Pet::Own),
+    Ctl::Pet(Pet::None),
+    Ctl::Tint(0),
+    Ctl::Tint(1),
+    Ctl::Tint(2),
+    Ctl::Tint(3),
+    Ctl::Tint(4),
+    Ctl::Tint(5),
+    Ctl::Tint(6),
+    Ctl::Tint(7),
+    Ctl::Size(0),
+    Ctl::Size(1),
+    Ctl::Size(2),
+    Ctl::Size(3),
+    Ctl::Looks,
     Ctl::Widget,
     Ctl::Autostart,
     Ctl::Update,
 ];
 
 // ---------------------------------------------------------------- 상태
+
+/// 아래쪽 판에 나온 것
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sheet {
+    Settings,
+    Records,
+    Looks,
+}
 
 /// 열려 있는 조절 판
 struct Edit {
@@ -135,6 +176,7 @@ enum News {
     Found(Option<Found>),
     /// 임시 파일의 용량
     Temp(u64),
+    Picture(Taken),
     Switched(bool),
 }
 
@@ -171,7 +213,16 @@ struct App {
     /// 임시 파일을 재기 시작한 때
     temp_at: Option<u64>,
     recorder: Recorder,
+    sheet: Sheet,
     page: Page,
+    /// 사용자가 고른 그림
+    own: Option<Picture>,
+    /// 고른 그림을 가져오는 중인지. 다 가져오면 바로 띄울지도 함께 둔다.
+    taking: Option<bool>,
+    /// 고른 그림을 쓰지 못한 까닭
+    trouble: Option<&'static str>,
+    /// 색 고르는 창에 있는 내 색 열여섯 칸
+    palette: [COLORREF; 16],
     autostart: bool,
     update: Update,
     /// 새 버전을 물어보고 답을 기다리는 중
@@ -227,7 +278,12 @@ impl App {
             temp: None,
             temp_at: None,
             recorder: Recorder::new(),
+            sheet: Sheet::Settings,
             page: Page::new(),
+            own: Picture::load(),
+            taking: None,
+            trouble: None,
+            palette: looks::palette(),
             autostart: sys::autostart(),
             update: Update::Unknown,
             asking: false,
@@ -439,7 +495,7 @@ impl App {
     /// 받아 둔 새 버전이 있으면, 창이 닫혀 있고 하던 일이 없을 때 바꾼다
     fn switch_if_idle(&mut self) {
         let Update::Ready(new) = self.update else { return };
-        let busy = self.boosting || self.menu_open || self.widget.held() || self.open();
+        let busy = self.boosting || self.menu_open || self.taking.is_some() || self.widget.held() || self.open();
         if busy || !self.save() {
             return;
         }
@@ -477,6 +533,7 @@ impl App {
                 self.temp = Some(size);
                 self.redraw();
             }
+            News::Picture(p) => self.took(p),
             News::Switched(true) => return true,
             News::Switched(false) => {
                 self.update = Update::Reverted;
@@ -628,7 +685,9 @@ impl App {
             Ctl::Minus | Ctl::Plus | Ctl::Entry => self.edit.is_some(),
             Ctl::Minimize | Ctl::Close | Ctl::Power | Ctl::Value(Field::Threshold) | Ctl::Records => true,
             Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_enabled(c),
-            _ if self.page.open => false,
+            Ctl::Pet(_) | Ctl::Tint(_) | Ctl::Size(_) => self.looks_enabled(c),
+            Ctl::Widget => self.sheet != Sheet::Records,
+            _ if self.sheet != Sheet::Settings => false,
             Ctl::Value(Field::SlowAfter | Field::SlowEvery) => self.s.rules.slow_on,
             Ctl::Value(Field::StopAfter) => self.s.rules.stop_on,
             Ctl::Now => !self.boosting,
@@ -696,11 +755,36 @@ impl App {
             Ctl::Widget => self.set_widget(!self.s.widget),
             Ctl::Now => self.boost(false),
             Ctl::Value(f) => self.edit(f),
-            Ctl::Records | Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_activate(c),
+            Ctl::Records if self.sheet == Sheet::Settings => self.turn_to(Sheet::Records),
+            Ctl::Records => self.turn_to(Sheet::Settings),
+            Ctl::Looks => self.turn_to(Sheet::Looks),
+            Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_activate(c),
+            Ctl::Pet(_) | Ctl::Tint(_) | Ctl::Size(_) => self.looks_activate(c),
             // 창 단추는 상태를 놓은 뒤에 창 함수가 처리한다. −/+ 는 누르는 순간 이미 움직였다.
             Ctl::Minimize | Ctl::Close | Ctl::Minus | Ctl::Plus | Ctl::Entry => {}
         }
         self.redraw();
+    }
+
+    /// 아래쪽 판을 바꾼다
+    fn turn_to(&mut self, sheet: Sheet) {
+        self.show_sheet(sheet);
+        self.open_page();
+    }
+
+    /// 새 화면에 없는 것에 초점이 있었으면 그 화면을 여닫는 단추나 고른 캐릭터로 옮긴다
+    fn show_sheet(&mut self, sheet: Sheet) {
+        let was = std::mem::replace(&mut self.sheet, sheet);
+        if was == Sheet::Looks {
+            self.trouble = None; // 다른 화면에 있을 때 실패했으면 다음에 들어왔을 때 알린다
+        }
+        if self.focus.is_some_and(|c| !self.enabled(c)) {
+            self.focus = Some(match (was, sheet) {
+                (_, Sheet::Looks) => Ctl::Pet(self.s.pet),
+                (Sheet::Looks, _) => Ctl::Looks,
+                _ => Ctl::Records,
+            });
+        }
     }
 
     fn edit(&mut self, f: Field) {
@@ -828,7 +912,7 @@ impl App {
                 }
             }
             VK_ESCAPE if self.edit.is_some() => self.edit = None,
-            VK_ESCAPE if self.page.open => self.open_page(false),
+            VK_ESCAPE if self.sheet != Sheet::Settings => self.turn_to(Sheet::Settings),
             VK_ESCAPE => return true,
             _ => {}
         }
@@ -1056,7 +1140,7 @@ fn hide(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     app(|a| {
         a.commit();
-        a.page.open = false;
+        a.show_sheet(Sheet::Settings);
         a.hover = None;
         a.buffer = None;
         if !a.widget.shown {
@@ -1110,6 +1194,7 @@ fn menu(hwnd: HWND, from: HWND) {
         if AppendMenuW(m, look, sizes.0 as usize, w!("위젯 크기")).is_err() {
             let _ = DestroyMenu(sizes); // 붙이지 못한 메뉴는 따로 지워야 한다
         }
+        let _ = AppendMenuW(m, MF_STRING, 6, w!("위젯 꾸미기"));
         let _ = AppendMenuW(m, MF_STRING, 4, w!("프로그램 끝내기"));
         let _ = SetMenuDefaultItem(m, 3, 0);
         let mut p = POINT::default();
@@ -1117,10 +1202,11 @@ fn menu(hwnd: HWND, from: HWND) {
         // 이 창을 앞으로 가져와야 메뉴 밖을 눌렀을 때 메뉴가 닫힌다
         let before = GetForegroundWindow();
         let _ = SetForegroundWindow(from);
-        app(|a| a.menu_open = true);
+        // 그림을 고르는 창이 떠 있을 때 메뉴를 열었다 닫아도, 그 창은 아직 떠 있다
+        let asking = app(|a| std::mem::replace(&mut a.menu_open, true)) == Some(true);
         let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, from, None);
         let _ = PostMessageW(from, WM_NULL, WPARAM(0), LPARAM(0));
-        app(|a| a.menu_open = false);
+        app(|a| a.menu_open = asking);
         let _ = DestroyMenu(m);
         if from != hwnd {
             let _ = SetForegroundWindow(before); // 위젯은 쓰던 창을 방해하지 않는다
@@ -1138,6 +1224,10 @@ fn menu(hwnd: HWND, from: HWND) {
             }
             5 => {
                 app(|a| a.set_widget(!widget));
+            }
+            6 => {
+                show(hwnd, false);
+                app(|a| a.turn_to(Sheet::Looks));
             }
             id if id as usize >= SIZE_ID => {
                 app(|a| a.choose_size(widget::SIZES[id as usize - SIZE_ID].1));
@@ -1293,6 +1383,10 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_APP_ROOM => {
             make_room(hwnd, false);
+            true
+        }
+        WM_APP_ASK => {
+            looks::choose(hwnd, w.0);
             true
         }
         WM_APP_NEWS => {

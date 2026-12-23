@@ -24,6 +24,20 @@ mod on {
         let [y, m, d] = n[..] else { return None };
         Some(crate::sys::Date(y, m, d))
     }
+    /// 파일을 고르는 창 대신 `pick` 파일에 적힌 그림을 고른 것으로 본다
+    pub fn picked() -> Option<String> {
+        fs::read_to_string(dir()?.join("pick")).ok().map(|s| s.trim().to_string())
+    }
+    /// 느린 공유 폴더에 있는 그림처럼, `heavy` 파일이 있는 동안 그림을 읽지 못하고 기다린다
+    pub fn heavy() {
+        while dir().is_some_and(|d| d.join("heavy").exists()) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// 색을 고르는 창 대신 `tint` 파일에 적힌 색을 고른 것으로 본다
+    pub fn tint() -> Option<u32> {
+        u32::from_str_radix(fs::read_to_string(dir()?.join("tint")).ok()?.trim(), 16).ok()
+    }
     /// 사용자가 쓰고 있는 앱 대신 `app` 파일에 적힌 앱을 쓰는 것으로 본다. 파일이 없으면 아무 앱도 쓰지 않는 것이다.
     pub fn front_app() -> Option<Option<String>> {
         Some(fs::read_to_string(dir()?.join("app")).ok().map(|s| s.trim().to_string()))
@@ -123,6 +137,13 @@ mod on {
         None
     }
     pub fn today() -> Option<crate::sys::Date> {
+        None
+    }
+    pub fn picked() -> Option<String> {
+        None
+    }
+    pub fn heavy() {}
+    pub fn tint() -> Option<u32> {
         None
     }
     pub fn front_app() -> Option<Option<String>> {

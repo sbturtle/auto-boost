@@ -2,6 +2,7 @@
 //! 소프트웨어 렌더러를 써서 그래픽 드라이버를 불러오지 않는다(메모리 절약).
 
 use crate::hooks;
+use crate::picture::Picture;
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -380,6 +381,57 @@ impl Gfx {
         unsafe { self.target.FillEllipse(&e, self.ink(c)) };
     }
 
+    pub fn oval(&self, (x, y): (f32, f32), (w, h): (f32, f32), c: Color) {
+        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: w, radiusY: h };
+        unsafe { self.target.FillEllipse(&e, self.ink(c)) };
+    }
+
+    /// `at` 을 원점으로 옮기고 기울이고 늘린 자리에서 그린다
+    pub fn moved(&self, at: (f32, f32), tilt: f32, (w, h): (f32, f32), draw: impl FnOnce()) {
+        let (mut was, (sin, cos)) = (Matrix3x2::identity(), tilt.sin_cos());
+        unsafe { self.target.GetTransform(&mut was) };
+        let z = was.M11; // 화면 배율. 그 밖에는 옮기기만 한다.
+        let new = Matrix3x2 {
+            M11: z * w * cos,
+            M12: z * w * sin,
+            M21: -z * h * sin,
+            M22: z * h * cos,
+            M31: was.M31 + z * at.0,
+            M32: was.M32 + z * at.1,
+        };
+        unsafe { self.target.SetTransform(&new) };
+        draw();
+        unsafe { self.target.SetTransform(&was) };
+    }
+
+    /// 그림의 아래쪽 가운데를 `at` 에 두고 `room` 안에 다 들어오게 그린다
+    pub fn picture(&self, p: &Picture, at: (f32, f32), room: (f32, f32)) {
+        let fit = (room.0 / p.w as f32).min(room.1 / p.h as f32);
+        let (w, h) = (p.w as f32 * fit, p.h as f32 * fit);
+        let mut now = Matrix3x2::identity();
+        unsafe { self.target.GetTransform(&mut now) };
+        // 화면에 나올 크기로 미리 줄여야 거칠어지지 않는다
+        let p = p.fit((w * now.M11.hypot(now.M12)).round().max(1.0) as usize);
+        let (size, kind) = (
+            D2D_SIZE_U { width: p.w as u32, height: p.h as u32 },
+            D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            },
+        );
+        let to = rect(at.0 - w / 2.0, at.1 - h, w, h).d2d();
+        let linear = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+        unsafe {
+            if let Ok(b) = self.target.CreateBitmap(size, Some(p.pixels.as_ptr() as _), p.w as u32 * 4, &kind) {
+                self.target.DrawBitmap(&b, Some(&to), 1.0, linear, None);
+            }
+        }
+    }
+
     /// 번짐 효과가 없는 렌더러라서 옅은 사각형을 겹쳐 그림자를 만든다. 가장자리가 띠처럼 보이지 않게 가운데 겹을 진하게 한다.
     pub fn shadow(&self, r: Rect, radius: f32, blur: f32, strength: f32) {
         if !self.sees(r.grow(blur)) {
@@ -567,7 +619,9 @@ mod tests {
             include_str!("ui/page.rs"),
             include_str!("ui/view.rs"),
             include_str!("ui/widget.rs"),
+            include_str!("ui/looks.rs"),
             include_str!("remove/window.rs"),
+            include_str!("pet.rs"),
             include_str!("boost.rs"),
             include_str!("apps.rs"),
         ];
