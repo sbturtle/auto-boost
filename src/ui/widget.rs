@@ -225,28 +225,29 @@ fn dpi_at(m: HMONITOR) -> u32 {
 }
 
 /// 모니터를 알아보는 값. 배율이나 해상도를 바꿔도 그대로고, 다른 모니터면 다르다.
-fn id_of(m: HMONITOR) -> Option<u32> {
+fn id_of(m: HMONITOR) -> u32 {
     if let Some(fake) = hooks::monitor() {
-        return Some(fake);
+        return fake;
     }
     let mut i = MONITORINFOEXW::default();
     i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     let mut d = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+    let hash = |name: &[u16]| {
+        let name = name.iter().take_while(|c| **c != 0);
+        name.fold(0x811C_9DC5, |h: u32, c| (h ^ *c as u32).wrapping_mul(0x0100_0193))
+    };
     unsafe {
-        if !GetMonitorInfoW(m, &mut i as *mut _ as *mut MONITORINFO).as_bool() {
-            return None;
-        }
+        let _ = GetMonitorInfoW(m, &mut i as *mut _ as *mut MONITORINFO);
         let mut n = 0;
         while EnumDisplayDevicesW(PCWSTR(i.szDevice.as_ptr()), n, &mut d, EDD_GET_DEVICE_INTERFACE_NAME).as_bool() {
             // 떼어 낸 모니터도 목록에 남아 있을 수 있어서 켜진 것을 찾는다
             if d.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 && d.DeviceID[0] != 0 {
-                let name = d.DeviceID.iter().take_while(|c| **c != 0);
-                return Some(name.fold(0x811C_9DC5, |h: u32, c| (h ^ *c as u32).wrapping_mul(0x0100_0193)));
+                return hash(&d.DeviceID);
             }
             n += 1;
         }
     }
-    None
+    hash(&i.szDevice) // 이름이 없는 가상 모니터
 }
 
 /// 화면 가장자리에서 띄우는 간격
@@ -335,6 +336,11 @@ impl App {
             let (at, m) = self.widget_spot();
             self.put_widget(at, m);
             self.draw_widget();
+            // 예전 버전은 모니터를 적지 않았다. 둔 자리에 그대로 나왔으면 지금 모니터로 적어 둔다.
+            if self.s.widget_screen.is_none() && self.s.widget_at == Some(self.widget.at) {
+                self.keep_spot();
+                self.changed();
+            }
         } else {
             w.buffer = None;
             if !self.open() {
@@ -379,19 +385,15 @@ impl App {
         ((dpi_at(m) * self.s.widget_size + 50) / 100).min(most_dpi(&screen(m).1, gap_at(m)))
     }
 
-    /// 위젯이 사용자가 둔 모니터에 있는지. 그 모니터를 떼었으면 다른 모니터에 나와 있다. `at` 은 끌거나 바꾸기 전의 자리다.
-    fn at_home(&self, at: (i32, i32)) -> bool {
-        match (self.s.widget_at, self.s.widget_screen) {
-            (Some(_), Some(id)) => id_of(self.widget.monitor()) == Some(id),
-            (Some(spot), None) => spot == at,
-            (None, _) => true,
-        }
+    /// 위젯이 사용자가 둔 모니터에 있는지. 그 모니터를 떼었으면 다른 모니터에 나와 있다.
+    fn at_home(&self) -> bool {
+        self.s.widget_at.is_none() || self.s.widget_screen == Some(id_of(self.widget.monitor()))
     }
 
     /// 지금 자리를 사용자가 둔 자리로 기억한다
     fn keep_spot(&mut self) {
         self.s.widget_at = Some(self.widget.at);
-        self.s.widget_screen = id_of(self.widget.monitor());
+        self.s.widget_screen = Some(id_of(self.widget.monitor()));
     }
 
     /// `card` 자리에 있던 위젯의 크기를 바꾼다
@@ -405,9 +407,9 @@ impl App {
 
     /// 메뉴에서 크기를 골랐을 때
     pub fn choose_size(&mut self, size: u32) {
-        let (card, at) = (self.widget.card(), self.widget.at);
+        let card = self.widget.card();
         // 옮긴 적이 없으면 화면 구석에 그대로 있고, 둔 자리에서 비켜나 있으면 크기만 바꾼다
-        if self.widget.shown && self.s.widget_at == Some(at) && self.at_home(at) {
+        if self.widget.shown && self.s.widget_at == Some(self.widget.at) && self.at_home() {
             let area = screen(self.widget.monitor()).1;
             self.size_widget(size, card, card.left + card.right > area.left + area.right);
             self.keep_spot();
@@ -523,7 +525,7 @@ impl App {
     fn release_widget(&mut self, at: Option<(i32, i32)>) -> Option<Part> {
         let p = self.widget.press.take()?;
         if p.moved {
-            if !p.part.is_edge() || self.widget.card() != p.card && self.at_home((p.card.left, p.card.top)) {
+            if !p.part.is_edge() || self.widget.card() != p.card && self.at_home() {
                 self.keep_spot();
             }
             self.changed();
