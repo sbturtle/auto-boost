@@ -42,11 +42,12 @@ pub struct Cpu {
 }
 
 impl Cpu {
-    pub fn measure(&mut self) {
+    /// 앞서 잰 때부터 `every`ms가 지났으면 다시 잰다. 너무 짧게 재면 값이 크게 튄다.
+    pub fn measure(&mut self, every: u64) {
         let now = awake_ms();
         let passed = now - self.at;
-        if passed < 800 {
-            return; // 너무 짧게 재면 값이 크게 튄다
+        if passed < every {
+            return;
         }
         let mut t = [FILETIME::default(); 3];
         let [idle, kernel, user] = &mut t;
