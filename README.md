@@ -80,4 +80,6 @@ GitHub Actions가 시험·빌드해서 릴리스를 만들고, 이미 쓰고 있
 
 ## 라이선스
 
+코드는 [MIT 라이선스](LICENSE)입니다. 저작권 표시만 남기면 자유롭게 쓰고 고치고 나눠도 됩니다.
+
 글꼴은 [Pretendard](https://github.com/orioncactus/pretendard)(SIL OFL 1.1)에서 화면에 쓰는 글자만 남긴 것입니다. 들어 있는 다른 저작물은 [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt)에 적었습니다.

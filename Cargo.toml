@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2021"
 description = "메모리 사용률이 기준을 넘으면 자동으로 부스트하는 트레이 프로그램"
 repository = "https://github.com/sbturtle/auto-boost"
+license = "MIT"
 publish = false
 
 [[bin]]
