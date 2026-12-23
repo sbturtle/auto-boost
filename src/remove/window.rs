@@ -121,9 +121,9 @@ impl App {
         (self.step, self.focus) = (Step::Busy, None);
         let (to, from) = channel();
         self.done = Some(from);
-        let (found, hwnd) = (self.left.clone(), self.hwnd.0 as isize);
+        let (programs, hwnd) = (self.left.programs.clone(), self.hwnd.0 as isize);
         std::thread::spawn(move || {
-            let closed = remove(&found).is_ok();
+            let closed = remove(&programs).is_ok();
             let _ = to.send((closed, find()));
             let _ = unsafe { PostMessageW(HWND(hwnd as _), WM_APP_DONE, WPARAM(0), LPARAM(0)) };
         });
@@ -164,7 +164,7 @@ impl App {
     /// 항목마다 이름과 설명, 처음에 있었는지, 아직 남아 있는지
     fn rows(&self) -> [(&'static str, String, bool, bool); 3] {
         let (f, l) = (&self.found, &self.left);
-        let program = match &f.files[..] {
+        let program = match &f.programs[..] {
             [] if f.is_empty() => "없어요".into(),
             [] => "찾지 못했어요. 남아 있으면 직접 지워 주세요".into(),
             [one] => one.display().to_string(),
@@ -173,11 +173,11 @@ impl App {
         let data = match f.data {
             None => "없어요".into(),
             Some(0) => "설정".into(),
-            Some(n) => format!("앱 기록 {n}일치 포함"),
+            Some(n) => format!("앱 기록 {n}일 치 포함"),
         };
         let startup = if f.startup { "등록되어 있어요" } else { "등록되어 있지 않아요" };
         [
-            ("프로그램", program, !f.files.is_empty(), !l.files.is_empty()),
+            ("프로그램", program, !f.programs.is_empty(), !l.programs.is_empty()),
             ("Windows 켤 때 같이 시작", startup.into(), f.startup, l.startup),
             ("설정과 앱 기록", data, f.data.is_some(), l.data.is_some()),
         ]
@@ -292,8 +292,7 @@ pub fn run() -> Result<()> {
         let name = w!("자동 부스트 지우기");
         let none = WINDOW_EX_STYLE(0);
         let hwnd = CreateWindowExW(none, class, name, STYLE, area.left, area.top, 100, 100, None, None, me, None)?;
-        let dpi = hooks::dpi().unwrap_or_else(|| GetDpiForWindow(hwnd));
-        let (w, h) = outer(dpi);
+        let (dpi, (w, h)) = fit(hwnd, hooks::dpi().unwrap_or_else(|| GetDpiForWindow(hwnd)), &area);
         let (x, y) = ((area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2);
         let _ = SetWindowPos(hwnd, None, x, y.max(area.top), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         let new = App::new(hwnd, dpi);
@@ -316,12 +315,15 @@ fn size(dpi: u32) -> (i32, i32) {
     (px(W), px(H))
 }
 
-/// 제목 줄까지 더한 창의 크기
-fn outer(dpi: u32) -> (i32, i32) {
+/// 그릴 배율과, 제목 줄까지 더한 창의 크기. 배율이 커서 창이 화면보다 길어지면 다 보이는 만큼만 키운다.
+fn fit(hwnd: HWND, dpi: u32, area: &RECT) -> (u32, (i32, i32)) {
+    let mut r = RECT::default();
+    // 제목 줄은 Windows 가 그리므로 화면의 진짜 배율을 따른다
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), GetDpiForWindow(hwnd)) };
+    let (across, down) = (r.right - r.left, r.bottom - r.top);
+    let dpi = dpi.min(((area.bottom - area.top - down) as f32 * 96.0 / H) as u32);
     let (w, h) = size(dpi);
-    let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
-    let _ = unsafe { AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), dpi) };
-    (r.right - r.left, r.bottom - r.top)
+    (dpi, (w + across, h + down))
 }
 
 /// 제목 줄을 창 바탕과 같은 색으로 맞춘다. Windows 10 은 색을 바꾸지 못해서 기본 모양으로 나온다.
@@ -393,9 +395,9 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_DPICHANGED => {
             let r = unsafe { *(l.0 as *const RECT) };
-            let dpi = (w.0 & 0xFFFF) as u32;
+            let area = ui::screen(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }).1;
+            let (dpi, (w, h)) = fit(hwnd, (w.0 & 0xFFFF) as u32, &area);
             app(|a| a.dpi = dpi);
-            let (w, h) = outer(dpi);
             let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
             app(|a| a.redraw());
             true

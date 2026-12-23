@@ -65,7 +65,7 @@ mod on {
     pub fn many() -> bool {
         dir().is_some()
     }
-    /// 지우기 시험이 사용자가 쓰는 프로그램을 건드리지 않게, 시험 폴더 안의 것만 우리 것으로 본다
+    /// 시험이 사용자가 쓰는 프로그램이나 설정, 기록을 건드리지 않게, 시험 폴더 안의 것만 우리 것으로 본다
     pub fn mine(path: &std::path::Path) -> bool {
         let low = |p: &std::path::Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
         dir().is_some_and(|d| low(path).starts_with(&(low(&d) + "\\")))
