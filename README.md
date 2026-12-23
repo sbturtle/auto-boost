@@ -87,7 +87,7 @@
 됩니다. 옮긴 뒤 「Windows 켤 때 같이 시작」을 다시 켜 주세요.
 
 **어떻게 지우나요?**
-[AutoBoost-Uninstall.exe](https://github.com/sbturtle/auto-boost/releases/latest/download/AutoBoost-Uninstall.exe)를 내려받아 실행하고 「지우기」를 누릅니다. 켜져 있는 프로그램을 끝내고 시작 프로그램 등록, 설정과 앱 기록, 프로그램 파일을 지웁니다.
+[AutoBoost-Uninstall.exe](https://github.com/sbturtle/auto-boost/releases/latest/download/AutoBoost-Uninstall.exe)를 내려받아 실행하고 「지우기」를 누릅니다. 켜져 있는 프로그램을 끝내고 시작 프로그램 등록, 설정과 앱 기록, 프로그램 파일을 지웁니다. 프로그램 파일을 찾지 못했다고 나오면 그 파일만 직접 지워 주세요.
 
 ![지우기 전과 지운 뒤의 삭제 프로그램](assets/uninstall.png)
 
