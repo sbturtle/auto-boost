@@ -1,0 +1,258 @@
+//! 위젯 꾸미기 화면. 설정 대신 아래쪽 판에 나온다. 고르면 떠 있는 위젯이 바로 바뀐다.
+
+use super::view::{W, WHITE};
+use super::widget::SIZES;
+use super::*;
+use crate::gfx::{alpha, mix, rect, rgb, Align, Font, Gfx, Rect};
+use crate::pet::{self, Look};
+use crate::picture;
+use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
+
+const L: f32 = 24.0;
+const R: f32 = W - 24.0;
+/// 캐릭터를 고르는 칸
+const TILE: (f32, f32) = (80.0, 86.0);
+const TILES: f32 = 320.0;
+const BETWEEN: f32 = 8.0;
+/// 색과 크기를 고르는 줄. 왼쪽에 이름을 적는다.
+const PICK: f32 = L + 46.0;
+const TINT_Y: f32 = 531.0;
+const SIZE_AT: Rect = rect(PICK, 560.0, R - PICK, 36.0);
+const SHOW: Rect = rect(16.0, 616.0, W - 32.0, 52.0);
+
+/// 고를 수 있는 색. 맨 앞은 원래 색이고, 맨 뒤에는 직접 고르는 칸이 하나 더 있다.
+const TINTS: [Option<u32>; 7] =
+    [None, Some(0xFFFFFF), Some(0xFF9EB5), Some(0xFFA45C), Some(0x8FD46B), Some(0x7CC7FF), Some(0xB79CFF)];
+pub const TINT_COUNT: usize = TINTS.len() + 1;
+
+/// 창을 띄워서 고르는 것
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ask {
+    Picture,
+    Tint,
+}
+
+impl App {
+    /// 지금 고른 캐릭터
+    pub fn look(&self) -> Look<'_> {
+        Look { pet: self.s.pet, tint: self.s.tint, own: self.own.as_ref() }
+    }
+
+    /// 기록 화면에서 말하는 캐릭터. 위젯에 띄우지 않기로 했거나 그림이 없으면 오리가 대신한다.
+    pub fn host(&self) -> Look<'_> {
+        let look = self.look();
+        let absent = look.pet == Pet::None || look.pet == Pet::Own && look.own.is_none();
+        if absent {
+            Look { pet: Pet::Duck, tint: None, own: None }
+        } else {
+            look
+        }
+    }
+
+    pub fn looks_area(&self, c: Ctl) -> Rect {
+        match c {
+            Ctl::Pet(p) => {
+                let i = Pet::ALL.iter().position(|q| *q == p).unwrap_or(0);
+                let (x, y) = ((i % 4) as f32, (i / 4) as f32);
+                rect(L + x * (TILE.0 + BETWEEN), TILES + y * (TILE.1 + BETWEEN), TILE.0, TILE.1)
+            }
+            Ctl::Tint(i) => {
+                let step = (R - PICK - 28.0) / (TINT_COUNT - 1) as f32;
+                rect(PICK + step * i as f32, TINT_Y - 14.0, 28.0, 28.0)
+            }
+            Ctl::Size(i) => {
+                let w = SIZE_AT.w / SIZES.len() as f32;
+                rect(SIZE_AT.x + w * i as f32, SIZE_AT.y, w, SIZE_AT.h)
+            }
+            Ctl::Widget => rect(SHOW.x + SHOW.w - 60.0, SHOW.y + 13.0, 44.0, 26.0),
+            _ => rect(0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    pub fn looks_enabled(&self, c: Ctl) -> bool {
+        self.sheet == Sheet::Looks && (!matches!(c, Ctl::Tint(_)) || self.s.pet.color().is_some())
+    }
+
+    pub fn looks_activate(&mut self, c: Ctl) {
+        self.unread = false;
+        match c {
+            // 그림이 아직 없거나, 이미 고른 「내 그림」을 다시 누르면 파일을 고른다
+            Ctl::Pet(Pet::Own) if self.own.is_none() || self.s.pet == Pet::Own => return self.ask(Ask::Picture),
+            Ctl::Pet(p) => self.s.pet = p,
+            Ctl::Tint(i) => match TINTS.get(i) {
+                Some(tint) => self.s.tint = *tint,
+                None => return self.ask(Ask::Tint),
+            },
+            Ctl::Size(i) => return self.choose_size(SIZES[i].1),
+            _ => return,
+        }
+        self.dress();
+    }
+
+    fn dress(&mut self) {
+        self.widget.stale();
+        self.changed();
+    }
+
+    /// 고르는 창은 상태를 놓은 뒤에 띄운다
+    fn ask(&self, what: Ask) {
+        let _ = unsafe { PostMessageW(self.hwnd, WM_APP_ASK, WPARAM(what as usize), LPARAM(0)) };
+    }
+
+    // --- 그리기 ---
+
+    pub fn draw_looks(&self, g: &Gfx) {
+        let t = &self.theme;
+        g.text("위젯 꾸미기", rect(L, 285.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
+        for p in Pet::ALL {
+            self.draw_tile(g, p);
+        }
+
+        let label = |y: f32, s: &str| g.text(s, rect(L, y - 15.0, 44.0, 30.0), Font::Body, Align::Left, t.text);
+        if self.s.pet.color().is_some() {
+            label(TINT_Y, "색");
+            self.draw_tints(g);
+        } else {
+            let (words, ink) = match self.s.pet {
+                _ if self.unread => ("이 그림은 열지 못했어요. 다른 그림을 골라 주세요", t.bad),
+                Pet::Own => ("「내 그림」을 다시 누르면 다른 그림을 고를 수 있어요", t.sub),
+                _ => ("캐릭터 없이 물만 보여요", t.sub),
+            };
+            g.text(words, rect(L, TINT_Y - 15.0, R - L, 30.0), Font::Small, Align::Left, ink);
+        }
+
+        label(SIZE_AT.y + SIZE_AT.h / 2.0, "크기");
+        g.fill(SIZE_AT, 11.0, t.well);
+        for (i, (name, size)) in SIZES.into_iter().enumerate() {
+            self.draw_choice(g, Ctl::Size(i), name, self.s.widget_size == size);
+        }
+
+        g.fill(SHOW, 18.0, t.panel);
+        let name = rect(SHOW.x + 16.0, SHOW.y, 200.0, SHOW.h);
+        g.text("작은 위젯 보이기", name, Font::Body, Align::Left, t.text);
+        self.draw_switch(g, Ctl::Widget, self.knobs[5]);
+        let (words, ink) = match self.unread && self.s.pet.color().is_some() {
+            true => ("이 그림은 열지 못했어요. 다른 그림을 골라 주세요", t.bad),
+            false => ("위젯의 양옆을 끌어도 크기를 바꿀 수 있어요", t.sub),
+        };
+        g.text(words, rect(0.0, 690.0, W, 20.0), Font::Small, Align::Center, ink);
+    }
+
+    fn draw_tile(&self, g: &Gfx, p: Pet) {
+        let t = &self.theme;
+        let (c, chosen) = (Ctl::Pet(p), self.s.pet == p);
+        let a = self.area(c);
+        g.fill(
+            a,
+            14.0,
+            if chosen {
+                t.chip
+            } else if self.hover == Some(c) {
+                t.well
+            } else {
+                t.panel
+            },
+        );
+        if chosen {
+            g.frame(a, 14.0, 2.0, t.blue);
+        }
+        let (x, y) = (a.x + a.w / 2.0, a.y + 48.0);
+        match p {
+            Pet::None => g.line((x - 7.0, y - 12.0), (x + 7.0, y - 12.0), 2.4, t.off),
+            Pet::Own if self.own.is_none() => {
+                g.frame(rect(x - 15.0, y - 27.0, 30.0, 30.0), 10.0, 1.8, t.off);
+                g.line((x - 6.0, y - 12.0), (x + 6.0, y - 12.0), 2.0, t.sub);
+                g.line((x, y - 18.0), (x, y - 6.0), 2.0, t.sub);
+            }
+            _ => {
+                let tint = self.s.tint.filter(|_| chosen);
+                g.fill(rect(x - 25.0, y - 2.0, 50.0, 9.0), 4.5, alpha(t.blue, 0.22));
+                pet::draw(g, Look { pet: p, tint, own: self.own.as_ref() }, (x, y - 4.0), 0.0, (1.5, 1.5), true);
+            }
+        }
+        let ink = if chosen { t.blue_text } else { t.sub };
+        g.text(p.name(), rect(a.x, a.y + 61.0, a.w, 20.0), Font::Label, Align::Center, ink);
+    }
+
+    fn draw_tints(&self, g: &Gfx) {
+        let t = &self.theme;
+        let own = self.s.tint.filter(|c| !TINTS.contains(&Some(*c)));
+        for i in 0..TINT_COUNT {
+            let c = Ctl::Tint(i);
+            let at = self.area(c).mid();
+            let color = TINTS.get(i).map_or(own, |c| c.or(self.s.pet.color()));
+            let chosen = TINTS.get(i).map_or(own.is_some(), |c| *c == self.s.tint);
+            if chosen {
+                g.dot(at, 15.5, t.blue);
+                g.dot(at, 13.5, t.sheet);
+            } else if self.hover == Some(c) {
+                g.dot(at, 14.5, t.track);
+            }
+            match color {
+                Some(c) => {
+                    g.dot(at, 11.0, mix(rgb(c), rgb(0), 0.12));
+                    g.dot(at, 10.2, rgb(c));
+                }
+                None => {
+                    // 직접 고르는 칸
+                    for (k, c) in [0xFF7E8A, 0xFFC94D, 0x7CCB62, 0x5AB0FF, 0xA98BFF].into_iter().enumerate() {
+                        let turn = (k as f32 * 72.0 - 90.0).to_radians();
+                        g.dot((at.0 + 6.2 * turn.cos(), at.1 + 6.2 * turn.sin()), 4.2, rgb(c));
+                    }
+                    g.dot(at, 3.6, WHITE);
+                }
+            }
+        }
+    }
+}
+
+/// 그림이나 색을 고르는 창을 띄운다. 그동안에는 새 버전으로 바꾸지 않는다.
+pub fn choose(hwnd: HWND, what: usize) {
+    let Some(first) = app(|a| {
+        let first = !std::mem::replace(&mut a.menu_open, true);
+        first.then(|| a.s.tint.or(a.s.pet.color()).unwrap_or(0))
+    }) else {
+        return;
+    };
+    let Some(now) = first else { return }; // 이미 고르는 중
+    if what == Ask::Picture as usize {
+        let picked = picture::choose(hwnd);
+        app(|a| {
+            match picked {
+                Some(Some(p)) => {
+                    a.own = Some(p);
+                    a.s.pet = Pet::Own;
+                    a.dress();
+                }
+                Some(None) => a.unread = true,
+                None => {}
+            }
+            a.redraw();
+        });
+    } else if let Some(c) = hooks::tint().or_else(|| choose_tint(hwnd, now)) {
+        app(|a| {
+            a.s.tint = Some(c);
+            a.dress();
+        });
+    }
+    app(|a| {
+        a.menu_open = false;
+        a.switch_if_idle();
+    });
+}
+
+fn choose_tint(hwnd: HWND, now: u32) -> Option<u32> {
+    // Windows 는 빨강과 파랑의 자리가 반대다
+    let swap = |c: u32| (c & 0xFF) << 16 | c & 0xFF00 | c >> 16 & 0xFF;
+    let mut kept = TINTS.map(|c| COLORREF(swap(c.unwrap_or(0xFFFFFF)))).to_vec();
+    kept.resize(16, COLORREF(0xFFFFFF));
+    let mut ask = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: hwnd,
+        rgbResult: COLORREF(swap(now)),
+        lpCustColors: kept.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN,
+        ..Default::default()
+    };
+    unsafe { ChooseColorW(&mut ask) }.as_bool().then(|| swap(ask.rgbResult.0))
+}

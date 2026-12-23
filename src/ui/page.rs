@@ -1,9 +1,9 @@
 //! 앱 기록 화면. 설정 대신 아래쪽 판에 나온다.
 
 use super::view::{H, W, WHITE};
-use super::widget::duck;
 use super::*;
 use crate::gfx::{alpha, mix, rect, rgb, Align, Font, Gfx, Rect};
+use crate::pet;
 use crate::record::{days, By, Day};
 use crate::sys::Date;
 
@@ -17,7 +17,6 @@ const SHOWN: usize = 5;
 const KEEP: Rect = rect(16.0, 628.0, W - 32.0, 52.0);
 
 pub struct Page {
-    pub open: bool,
     /// 보고 있는 날. 오늘이면 없다.
     date: Option<Date>,
     day: Day,
@@ -32,7 +31,7 @@ pub struct Page {
 
 impl Page {
     pub fn new() -> Self {
-        Page { open: false, date: None, day: Day::default(), past: vec![], by: By::Time, grown: 1.0, sure: false }
+        Page { date: None, day: Day::default(), past: vec![], by: By::Time, grown: 1.0, sure: false }
     }
 
     /// 지금 보고 있는 날의 자리. 오늘은 지난 날들의 다음이다.
@@ -64,7 +63,7 @@ impl App {
 
     pub fn page_enabled(&self, c: Ctl) -> bool {
         let p = &self.page;
-        p.open
+        self.sheet == Sheet::Records
             && match c {
                 Ctl::Older => p.at() > 0,
                 Ctl::Newer => p.at() < p.past.len(),
@@ -77,7 +76,6 @@ impl App {
     pub fn page_activate(&mut self, c: Ctl) {
         let sure = std::mem::take(&mut self.page.sure);
         match c {
-            Ctl::Records => return self.open_page(!self.page.open),
             Ctl::Older | Ctl::Newer => {
                 let at = if c == Ctl::Older { self.page.at() - 1 } else { self.page.at() + 1 };
                 self.page.date = self.page.past.get(at).copied();
@@ -96,7 +94,7 @@ impl App {
             }
             Ctl::Erase if sure => {
                 self.recorder.erase();
-                return self.open_page(true);
+                return self.open_page();
             }
             Ctl::Erase => {
                 self.page.sure = true;
@@ -109,18 +107,17 @@ impl App {
         self.animate();
     }
 
-    pub fn open_page(&mut self, open: bool) {
-        self.page = Page { open, by: self.page.by, ..Page::new() };
-        if open {
-            self.page.grown = 0.0;
-        }
+    /// 기록 화면을 처음 상태로 돌린다
+    pub fn open_page(&mut self) {
+        let grown = if self.sheet == Sheet::Records { 0.0 } else { 1.0 };
+        self.page = Page { grown, by: self.page.by, ..Page::new() };
         self.look_again();
         self.animate();
     }
 
     /// 그사이 쌓인 기록을 가져온다. 화면을 열어 둔 채로 날이 바뀌면 어제도 지난 날이 된다.
     pub fn look_again(&mut self) {
-        if !self.page.open {
+        if self.sheet != Sheet::Records {
             return;
         }
         self.recorder.recheck();
@@ -158,14 +155,7 @@ impl App {
         }
         g.fill(TABS, 11.0, t.well);
         for (by, name) in [(By::Time, "쓴 시간"), (By::Memory, "메모리"), (By::Cpu, "CPU")] {
-            let (c, chosen) = (Ctl::Rank(by), self.page.by == by);
-            let a = self.area(c);
-            if chosen {
-                g.shadow(a.grow(-3.0), 8.0, 5.0, 0.14);
-                g.fill(a.grow(-3.0), 8.0, t.float);
-            }
-            let color = if chosen || self.hover == Some(c) { t.text } else { t.sub };
-            g.text(name, a, Font::Label, Align::Center, color);
+            self.draw_choice(g, Ctl::Rank(by), name, self.page.by == by);
         }
         self.draw_rank(g, &day);
         self.draw_keep(g);
@@ -191,9 +181,9 @@ impl App {
             }
             (None, _) => ("아직 기록이 없어요", "앱 기록을 켜면 여기에 나와요".to_string()),
         };
-        // 1등을 알려 주는 오리
+        // 1등을 알려 주는 캐릭터
         g.fill(rect(L + 6.0, SAYS.y + 36.0, 42.0, 9.0), 4.5, alpha(t.blue, 0.22));
-        duck(g, (L + 27.0, SAYS.y + 34.0), 0.0, (-1.25, 1.25), !top.is_empty());
+        pet::draw(g, self.host(), (L + 27.0, SAYS.y + 34.0), 0.0, (-1.25, 1.25), !top.is_empty());
         g.fill(SAYS, 14.0, t.panel);
         if let Ok(p) =
             g.path(&[(SAYS.x + 1.0, SAYS.y + 17.0), (SAYS.x - 7.0, SAYS.y + 25.0), (SAYS.x + 1.0, SAYS.y + 31.0)], true)
@@ -256,7 +246,7 @@ impl App {
         let t = &self.theme;
         let mid = W / 2.0;
         g.fill(rect(mid - 46.0, 383.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
-        duck(g, (mid, 380.0), 0.0, (-2.6, 2.6), true);
+        pet::draw(g, self.host(), (mid, 380.0), 0.0, (-2.6, 2.6), true);
         let line = |y: f32, s: &str, font, c| g.text(s, rect(0.0, y, W, 24.0), font, Align::Center, c);
         line(418.0, "오늘 가장 많이 쓴 앱은 뭘까요?", Font::Head, t.text);
         line(448.0, "앱마다 쓴 시간과 메모리, CPU를 하루씩 모아 보여 드려요", Font::Small, t.sub);

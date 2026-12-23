@@ -67,7 +67,10 @@ impl App {
             Ctl::Now => rect(R - 116.0, 286.0, 116.0, 42.0),
             Ctl::Quiet => rect(OPTIONS.x + OPTIONS.w - 190.0, OPTIONS.y + 12.0, 76.0, 34.0),
             Ctl::Manager => rect(OPTIONS.x + OPTIONS.w - 114.0, OPTIONS.y + 12.0, 102.0, 34.0),
+            Ctl::Widget if self.sheet == Sheet::Looks => self.looks_area(c),
             Ctl::Widget => switch(OPTIONS.y + 80.0, OPTIONS.x + OPTIONS.w - 16.0),
+            Ctl::Looks => rect(OPTIONS.x + OPTIONS.w - 136.0, OPTIONS.y + 66.0, 64.0, 28.0),
+            Ctl::Pet(_) | Ctl::Tint(_) | Ctl::Size(_) => self.looks_area(c),
             Ctl::Autostart => switch(OPTIONS.y + 120.0, OPTIONS.x + OPTIONS.w - 16.0),
             Ctl::Update => switch(OPTIONS.y + 160.0, OPTIONS.x + OPTIONS.w - 16.0),
             Ctl::Entry => pop,
@@ -290,12 +293,14 @@ impl App {
         }
         g.fill(rect(0.0, SHEET, W, H - SHEET + CURVE), CURVE, self.theme.sheet);
         if g.sees(rect(0.0, TANK_END, W, H - TANK_END)) {
-            if self.page.open {
-                self.draw_page(g);
-            } else {
-                self.draw_now(g);
-                self.draw_timer(g);
-                self.draw_options(g);
+            match self.sheet {
+                Sheet::Settings => {
+                    self.draw_now(g);
+                    self.draw_timer(g);
+                    self.draw_options(g);
+                }
+                Sheet::Records => self.draw_page(g),
+                Sheet::Looks => self.draw_looks(g),
             }
         }
         if let (true, None, Some(c)) = (self.ring, &self.edit, self.focus) {
@@ -391,7 +396,7 @@ impl App {
         });
         g.text(&format!("CPU {cpu} · 임시 파일 {temp}"), rect(L, 236.0, 240.0, 20.0), Font::Label, Align::Left, soft);
 
-        let (a, open) = (self.area(Ctl::Records), self.page.open);
+        let (a, open) = (self.area(Ctl::Records), self.sheet != Sheet::Settings);
         let (words, d) = if open { ("돌아가기", -1.0) } else { ("앱 기록", 1.0) };
         let w = g.width(words, Font::Label);
         if self.hover == Some(Ctl::Records) {
@@ -614,13 +619,7 @@ impl App {
             (Ctl::Quiet, "조용히", self.s.method == Method::Quiet),
             (Ctl::Manager, "PC Manager", self.s.method == Method::PcManager),
         ] {
-            let a = self.area(c);
-            if chosen {
-                g.shadow(a.grow(-3.0), 8.0, 5.0, 0.14);
-                g.fill(a.grow(-3.0), 8.0, t.float);
-            }
-            let color = if chosen || self.hover == Some(c) { t.text } else { t.sub };
-            g.text(name, a, Font::Label, Align::Center, color);
+            self.draw_choice(g, c, name, chosen);
         }
 
         for (c, name, k) in [
@@ -631,6 +630,9 @@ impl App {
             g.text(name, rect(x, y, 220.0, 30.0), Font::Body, Align::Left, t.text);
             self.draw_switch(g, c, k);
         }
+        let a = self.area(Ctl::Looks);
+        g.fill(a, 10.0, if self.hover == Some(Ctl::Looks) { t.chip_hot } else { t.chip });
+        g.text("꾸미기", a, Font::Label, Align::Center, t.blue_text);
 
         let (name, now) = ("자동 업데이트", Version::current());
         g.text(name, rect(x, OPTIONS.y + 145.0, 140.0, 30.0), Font::Body, Align::Left, t.text);
@@ -650,6 +652,18 @@ impl App {
             _ => ("창을 닫아도 트레이에서 계속 돌아요".to_string(), t.sub),
         };
         g.text(&foot, rect(0.0, 690.0, W, 20.0), Font::Small, Align::Center, color);
+    }
+
+    /// 나란히 놓인 칸 가운데 하나. 고른 칸만 떠 있는 것처럼 보인다.
+    pub fn draw_choice(&self, g: &Gfx, c: Ctl, name: &str, chosen: bool) {
+        let t = &self.theme;
+        let a = self.area(c);
+        if chosen {
+            g.shadow(a.grow(-3.0), 8.0, 5.0, 0.14);
+            g.fill(a.grow(-3.0), 8.0, t.float);
+        }
+        let color = if chosen || self.hover == Some(c) { t.text } else { t.sub };
+        g.text(name, a, Font::Label, Align::Center, color);
     }
 
     pub fn draw_switch(&self, g: &Gfx, c: Ctl, k: f32) {

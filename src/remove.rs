@@ -3,7 +3,7 @@
 
 pub mod window;
 
-use crate::{apps, hooks, record, settings, sys, ui, update};
+use crate::{apps, hooks, picture, record, settings, sys, ui, update};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -90,9 +90,10 @@ fn startup() -> Option<PathBuf> {
     sys::startup_file().filter(|f| hooks::mine(f) && (!f.exists() || is_ours(f)))
 }
 
+/// 설정과 위젯에 띄우려고 고른 그림
 fn setting_files() -> Vec<PathBuf> {
-    let all = settings::path().map_or(vec![], |p| vec![p.with_extension("tmp"), p]);
-    all.into_iter().filter(|f| f.exists()).collect()
+    let both = settings::path().into_iter().chain(picture::path());
+    both.flat_map(|p| [p.with_extension("tmp"), p]).filter(|f| f.exists()).collect()
 }
 
 /// `exe` 자리에 있는 우리 파일. 업데이트가 끊겼으면 새 파일이나 이전 파일이 옆에 남아 있다.

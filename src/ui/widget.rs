@@ -5,11 +5,12 @@ use super::view::{bolt, Tank, WHITE};
 use super::water::{Stir, Water};
 use super::*;
 use crate::gfx::{alpha, mix, rect, rgb, Align, Buffer, Color, Font};
+use crate::pet;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 // ---------------------------------------------------------------- 배치 (배율 100% 기준)
 
-/// 창 안에서 카드가 놓이는 곳. 위에는 오리 머리가 나올 자리를 둔다.
+/// 창 안에서 카드가 놓이는 곳. 위에는 캐릭터의 머리가 나올 자리를 둔다.
 const CARD: Rect = rect(0.0, 16.0, 196.0, 84.0);
 const ROUND: f32 = 20.0;
 const TANK: Tank = Tank { area: CARD, round: ROUND, full: CARD.y + 9.0, zero: CARD.y + CARD.h, scale: 0.5 };
@@ -211,7 +212,7 @@ impl Widget {
     }
 }
 
-/// 카드 창과 그림자 창. 카드 창은 오리 머리까지 담는다.
+/// 카드 창과 그림자 창. 카드 창은 캐릭터의 머리까지 담는다.
 const BODY: Rect = rect(0.0, 0.0, CARD.w, CARD.y + CARD.h);
 const UNDER: Rect = rect(CARD.x - 12.0, CARD.y - 8.0, CARD.w + 24.0, CARD.h + 24.0);
 
@@ -645,10 +646,10 @@ impl App {
         let n = format!("{:.0}", self.mem.percent);
         let unit = 18.0 + g.width(&n, Font::Big);
         let words = Words { n, unit, cpu: self.cpu_line(), line: self.widget_line() };
-        // 기준선과 테두리는 오리 뒤로 지나가고, 물은 오리 앞을 가린다
+        // 기준선과 테두리는 캐릭터 뒤로 지나가고, 물은 캐릭터 앞을 가린다
         self.draw_sky(g, &TANK, water)?;
         self.draw_lines(g, dry, &words);
-        self.draw_duck(g);
+        self.draw_pet(g);
         let front = self.draw_water(g, &TANK, water)?;
         self.draw_words(g, dry, &words);
         g.inside(&front, || {
@@ -733,70 +734,14 @@ impl App {
         bolt(g, (x, y), if self.boosting { 14.0 } else { 18.0 }, ink);
     }
 
-    /// 물에 떠서 사용률을 지켜보는 오리. 물결을 따라 오르내리며 기울고, 꺼져 있으면 잔다.
-    fn draw_duck(&self, g: &Gfx) {
+    /// 물에 떠서 사용률을 지켜보는 캐릭터. 물결을 따라 오르내리며 기울고, 꺼져 있으면 잔다.
+    fn draw_pet(&self, g: &Gfx) {
         let water = &self.widget.water;
         let surface = |x: f32| TANK.y(water.level) + water.wave(x / TANK.scale, false) * TANK.scale;
         let x = 118.0;
         let tilt = ((surface(x + 9.0) - surface(x - 9.0)) / 18.0).atan();
-        duck(g, (x, surface(x)), tilt, (1.0, 1.0), self.watch.is_some());
+        pet::draw(g, self.look(), (x, surface(x)), tilt, (1.0, 1.0), self.watch.is_some());
     }
-}
-
-/// 물에 뜬 오리. `at` 은 물에 닿는 자리다. 가로 크기가 음수면 오른쪽을 본다. 깨어 있지 않으면 눈을 감는다.
-pub fn duck(g: &Gfx, (x0, y0): (f32, f32), tilt: f32, (w, h): (f32, f32), awake: bool) {
-    const BODY: [(f32, f32); 11] = [
-        (-10.6, -1.5),
-        (-8.0, 3.6),
-        (-1.0, 5.6),
-        (6.5, 4.4),
-        (11.0, -0.6),
-        (13.6, -8.2),
-        (10.4, -7.2),
-        (6.4, -4.6),
-        (1.6, -5.4),
-        (-4.0, -8.6),
-        (-9.2, -6.4),
-    ];
-    const WING: [(f32, f32); 6] = [(-1.6, -1.8), (1.0, 1.4), (5.6, 1.0), (8.6, -2.8), (5.0, -2.6), (1.4, -3.6)];
-    const BEAK: [(f32, f32); 6] =
-        [(-10.6, -13.6), (-13.4, -12.8), (-16.8, -12.4), (-15.6, -10.2), (-12.6, -9.2), (-10.0, -9.8)];
-    let (sin, cos) = tilt.sin_cos();
-    let at = |(x, y): (f32, f32)| (x0 + x * w * cos - y * h * sin, y0 + x * w * sin + y * h * cos);
-    let shape = |points: &[(f32, f32)], c: Color| {
-        let points: Vec<_> = curve(points).into_iter().map(at).collect();
-        if let Ok(p) = g.path(&points, true) {
-            g.fill_path(&p, c);
-        }
-    };
-    shape(&BEAK, rgb(0xFF8A3D));
-    shape(&BODY, rgb(0xFFD23F));
-    g.dot(at((-5.6, -12.6)), 6.6 * h, rgb(0xFFD23F));
-    shape(&WING, rgb(0xF7B52C));
-    g.dot(at((-4.0, -10.2)), 1.5 * h, alpha(rgb(0xFF7A59), 0.5));
-    if awake {
-        g.dot(at((-8.0, -13.8)), 1.25 * h, rgb(0x33261D));
-        g.dot(at((-8.4, -14.2)), 0.45 * h, WHITE);
-    } else {
-        let lid = |i: i32| (-8.2 + 1.5 * (i as f32 / 4.0), -13.6 + 0.7 * (1.0 - (i as f32 / 4.0).powi(2)));
-        let points: Vec<_> = (-4..=4).map(lid).map(at).collect();
-        if let Ok(p) = g.path(&points, false) {
-            g.trace(&p, 0.9 * h, rgb(0x33261D));
-        }
-    }
-}
-
-/// 점들을 지나는 매끄러운 닫힌 곡선
-fn curve(p: &[(f32, f32)]) -> Vec<(f32, f32)> {
-    let n = p.len();
-    let mix = |a: f32, b: f32, c: f32, d: f32, t: f32| {
-        b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
-    };
-    let step = |i: usize, t: f32| {
-        let [a, b, c, d] = [n - 1, 0, 1, 2].map(|k| p[(i + k) % n]);
-        (mix(a.0, b.0, c.0, d.0, t), mix(a.1, b.1, c.1, d.1, t))
-    };
-    (0..n).flat_map(|i| (0..8).map(move |k| (i, k as f32 / 8.0))).map(|(i, t)| step(i, t)).collect()
 }
 
 // ---------------------------------------------------------------- 창

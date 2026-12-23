@@ -3,8 +3,9 @@
 use super::{find, remove, Found};
 use crate::gfx::{alpha, mix, rect, rgb, Align, Buffer, Font, Gfx, Rect};
 use crate::hooks;
+use crate::pet::{self, Look, Pet};
 use crate::tray::icon;
-use crate::ui::{self, duck, match_theme, monitor_at, Theme, WHITE};
+use crate::ui::{self, match_theme, monitor_at, Theme, WHITE};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -208,7 +209,8 @@ impl App {
         g.fill(rect(0.0, 0.0, W, H), 0.0, t.sheet);
         let mid = W / 2.0;
         g.fill(rect(mid - 46.0, 81.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
-        duck(g, (mid, 78.0), 0.0, (-2.6, 2.6), !matches!(self.step, Step::Done | Step::Nothing));
+        let duck = Look { pet: Pet::Duck, tint: None, own: None };
+        pet::draw(g, duck, (mid, 78.0), 0.0, (-2.6, 2.6), !matches!(self.step, Step::Done | Step::Nothing));
         let (title, about) = self.words();
         let bad = matches!(self.step, Step::Left | Step::Unsure | Step::Running);
         g.text(title, rect(0.0, 114.0, W, 26.0), Font::Head, Align::Center, t.text);
