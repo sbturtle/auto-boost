@@ -69,7 +69,7 @@ cargo build --release   # target\release\AutoBoost.exe
 
 1. `Cargo.toml`의 `version`을 올리고 `cargo build`를 한 번 돌립니다(`Cargo.lock`도 같이 바뀝니다).
 2. `CHANGELOG.md` 맨 위에 `## 1.0.1`처럼 제목을 달고 바뀐 점을 적습니다. 이 내용이 릴리스 설명이 됩니다.
-3. 브랜치를 파서 PR로 올립니다. 시험과 빌드가 자동으로 돌고, 이 저장소의 브랜치에서 올린 PR은 코드 리뷰도 돕니다.
+3. 브랜치를 파서 PR로 올립니다. 시험과 빌드가 자동으로 돌고, 이 저장소의 브랜치에서 올린 PR은 초안이 아니면 코드 리뷰도 돕니다.
 4. PR을 `main`에 합친 뒤, GitHub의 `main`에 같은 번호의 태그를 붙입니다. `main`에 없는 커밋은 릴리스되지 않습니다.
 
 ```powershell
