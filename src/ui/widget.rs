@@ -69,6 +69,8 @@ struct Face {
     percent: i64,
     line: String,
     threshold: u32,
+    /// 기준을 넘었는지. 숫자는 그대로여도 물 색이 바뀐다.
+    over: bool,
     hover: Option<Part>,
     down: bool,
 }
@@ -385,10 +387,12 @@ impl App {
 
     /// 움직이는 중이거나 보이는 것이 바뀌었을 때만 다시 그린다
     pub fn refresh_widget(&mut self, moving: bool) {
+        let (top, line) = self.marks(&TANK);
         let face = Face {
             percent: self.mem.percent.round() as i64,
             line: self.widget_line(),
             threshold: self.s.rules.threshold,
+            over: top < line,
             hover: self.widget.hover,
             down: self.widget.down(),
         };

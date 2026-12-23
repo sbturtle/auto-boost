@@ -244,7 +244,7 @@ impl App {
 
     /// 사용률의 높이와 기준선의 높이. 색은 움직이는 중인 물 높이가 아니라 도착할 높이에 맞춘다.
     /// 그래야 물결만 움직일 때 나머지를 그대로 둘 수 있다.
-    fn marks(&self, tank: &Tank) -> (f32, f32) {
+    pub fn marks(&self, tank: &Tank) -> (f32, f32) {
         (tank.y(self.mem.percent as f32), tank.y(self.s.rules.threshold as f32))
     }
 
