@@ -1,4 +1,4 @@
-//! 이 PC 에서 자동 부스트를 지운다. 자동 부스트가 PC 에 만드는 것은 실행 파일, 시작 프로그램 등록, 설정과 앱 기록이 전부다.
+//! 이 PC에서 자동 부스트를 지운다. 자동 부스트가 PC에 만드는 것은 실행 파일, 시작 프로그램 등록, 설정과 앱 기록이 전부다.
 //! 이름만 같은 다른 프로그램을 지우지 않도록, 실행 파일에 적힌 이름이 맞는 것만 지운다.
 
 pub mod window;
@@ -17,61 +17,61 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, WM_DE
 /// `build.rs` 가 실행 파일에 적는 이름
 const PRODUCT: &str = "자동 부스트";
 
-/// 이 PC 에 남아 있는 것
+/// 이 PC에 남아 있는 것
 #[derive(Clone, Default, Debug)]
 pub struct Found {
     /// 실행 파일이 놓인 자리. 업데이트가 남긴 파일만 있을 수도 있다.
     pub programs: Vec<PathBuf>,
     pub startup: bool,
-    /// 설정이나 앱 기록이 있는지와, 앱 기록이 며칠 치인지
-    pub data: Option<usize>,
+    pub settings: bool,
+    /// 앱 기록이 있으면 며칠 치인지. 쓰다 만 파일만 있으면 0이다.
+    pub records: Option<usize>,
 }
 
 impl Found {
     pub fn is_empty(&self) -> bool {
-        self.programs.is_empty() && !self.startup && self.data.is_none()
+        self.programs.is_empty() && !self.startup && !self.has_data()
+    }
+
+    pub fn has_data(&self) -> bool {
+        self.settings || self.records.is_some()
     }
 }
 
-pub fn find() -> Found {
+/// `known` 은 앞서 찾은 자리다. 프로그램을 끝내고 등록을 지운 뒤에는 이것 말고 단서가 없을 수 있다.
+pub fn find(known: &[PathBuf]) -> Found {
     let running = windows().into_iter().map(|w| w.2);
     let beside = std::env::current_exe().ok().map(|me| me.with_file_name("AutoBoost.exe"));
     let startup = startup();
     let mut programs: Vec<PathBuf> = vec![];
-    for exe in running.chain(startup.clone()).chain(beside).chain(sys::tray_files()) {
-        let known = programs.iter().any(|k| k.as_os_str().eq_ignore_ascii_case(&exe));
-        if !known && !ours_at(&exe).is_empty() {
+    let known = known.iter().cloned();
+    for exe in known.chain(running).chain(startup.clone()).chain(beside).chain(sys::tray_files()) {
+        let twice = programs.iter().any(|k| k.as_os_str().eq_ignore_ascii_case(&exe));
+        if !twice && !ours_at(&exe).is_empty() {
             programs.push(exe);
         }
     }
-    let data = (!data_files().is_empty()).then(|| record::days().len());
-    Found { programs, startup: startup.is_some(), data }
+    let records = (!record::files().is_empty()).then(|| record::days().len());
+    Found { programs, startup: startup.is_some(), settings: !setting_files().is_empty(), records }
 }
 
-/// 떠 있는 프로그램을 끝내지 못해서 아무것도 지우지 않았다
-pub struct StillRunning;
-
-/// `programs` 와 등록, 설정, 기록을 지운다. 지우지 못한 것이 있는지는 다시 찾아보면 안다.
+/// `programs` 와 등록, 설정, 기록을 지운다. 떠 있는 프로그램을 끝내지 못하면 아무것도 지우지 않고 false.
+/// 지우지 못한 것이 있는지는 다시 찾아보면 안다.
 /// 떠 있던 프로그램은 끝나면서 설정을 저장하므로, 지울 파일은 모두 끝낸 뒤에 찾는다.
-pub fn remove(programs: &[PathBuf]) -> Result<(), StillRunning> {
+pub fn remove(programs: &[PathBuf]) -> bool {
     if !close_all() {
-        return Err(StillRunning);
+        return false;
     }
     if startup().is_some() {
         sys::forget_startup();
     }
-    for f in data_files() {
-        wipe(&f);
-    }
+    record::files().iter().chain(&setting_files()).for_each(|f| wipe(f));
     // 비어 있을 때만 지워진다. 우리가 만들지 않은 파일이 있으면 그대로 둔다.
     for folder in [record::folder(), settings::path().and_then(|p| Some(p.parent()?.to_path_buf()))] {
         let _ = folder.map(fs::remove_dir);
     }
-    for exe in programs {
-        // 하나라도 못 지우면 뒤에 있는 실행 파일을 남겨 둔다. 그래야 다시 찾아서 마저 지울 수 있다.
-        let _ = ours_at(exe).iter().all(|f| wipe(f));
-    }
-    Ok(())
+    programs.iter().flat_map(|exe| ours_at(exe)).for_each(|f| wipe(&f));
+    true
 }
 
 /// 시작 프로그램으로 등록된 실행 파일. 파일은 없고 등록만 남아 있을 수도 있다.
@@ -79,31 +79,26 @@ fn startup() -> Option<PathBuf> {
     sys::startup_file().filter(|f| hooks::mine(f) && (!f.exists() || is_ours(f)))
 }
 
-/// 설정과 앱 기록 파일
-fn data_files() -> Vec<PathBuf> {
-    let settings = settings::path().map_or(vec![], |p| vec![p.with_extension("tmp"), p]);
-    settings.into_iter().filter(|f| f.exists()).chain(record::files()).collect()
+fn setting_files() -> Vec<PathBuf> {
+    let all = settings::path().map_or(vec![], |p| vec![p.with_extension("tmp"), p]);
+    all.into_iter().filter(|f| f.exists()).collect()
 }
 
 /// `exe` 자리에 있는 우리 파일. 업데이트가 끊겼으면 새 파일이나 이전 파일이 옆에 남아 있다.
+/// 이름이 비슷한 남의 파일일 수도 있어서 하나씩 따로 확인한다.
 fn ours_at(exe: &Path) -> Vec<PathBuf> {
-    let files = update::files_of(exe.to_path_buf());
-    // 받다 만 새 파일에서는 이름을 읽을 수 없지만, 우리 프로그램 옆에 있으면 업데이트가 남긴 것이다
-    let whole = is_ours(exe);
-    files.into_iter().filter(|f| f.exists() && (whole && hooks::mine(f) || is_ours(f))).collect()
+    update::files_of(exe.to_path_buf()).into_iter().filter(|f| is_ours(f)).collect()
 }
 
 fn is_ours(exe: &Path) -> bool {
     hooks::mine(exe) && exe.to_str().and_then(apps::written).is_some_and(|name| name == PRODUCT)
 }
 
-/// 지웠으면 true. 방금 끝난 프로그램의 파일은 백신이 잠깐 붙잡고 있을 수 있어서 몇 번 해 본다.
-fn wipe(f: &Path) -> bool {
-    let gone = update::patiently(|| fs::remove_file(f));
-    if !gone {
+/// 방금 끝난 프로그램의 파일은 백신이 잠깐 붙잡고 있을 수 있어서 몇 번 해 본다
+fn wipe(f: &Path) {
+    if !update::patiently(|| fs::remove_file(f)) {
         hooks::log("not removed");
     }
-    gone
 }
 
 // ---------------------------------------------------------------- 떠 있는 프로그램

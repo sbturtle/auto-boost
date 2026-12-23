@@ -71,7 +71,7 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 impl App {
     fn new(hwnd: HWND, dpi: u32) -> Self {
-        let found = find();
+        let found = find(&[]);
         App {
             hwnd,
             dpi,
@@ -123,8 +123,8 @@ impl App {
         self.done = Some(from);
         let (programs, hwnd) = (self.left.programs.clone(), self.hwnd.0 as isize);
         std::thread::spawn(move || {
-            let closed = remove(&programs).is_ok();
-            let _ = to.send((closed, find()));
+            let closed = remove(&programs);
+            let _ = to.send((closed, find(&programs)));
             let _ = unsafe { PostMessageW(HWND(hwnd as _), WM_APP_DONE, WPARAM(0), LPARAM(0)) };
         });
         self.redraw();
@@ -170,16 +170,17 @@ impl App {
             [one] => one.display().to_string(),
             [one, more @ ..] => format!("{}곳 · {}", more.len() + 1, one.display()),
         };
-        let data = match f.data {
-            None => "없어요".into(),
-            Some(0) => "설정".into(),
-            Some(n) => format!("앱 기록 {n}일 치 포함"),
+        let data = match (f.settings, f.records) {
+            (false, None) => "없어요".into(),
+            (true, None) => "설정".into(),
+            (_, Some(0)) => "쓰다 만 앱 기록".into(),
+            (_, Some(n)) => format!("앱 기록 {n}일 치 포함"),
         };
         let startup = if f.startup { "등록되어 있어요" } else { "등록되어 있지 않아요" };
         [
             ("프로그램", program, !f.programs.is_empty(), !l.programs.is_empty()),
             ("Windows 켤 때 같이 시작", startup.into(), f.startup, l.startup),
-            ("설정과 앱 기록", data, f.data.is_some(), l.data.is_some()),
+            ("설정과 앱 기록", data, f.has_data(), l.has_data()),
         ]
     }
 
@@ -318,7 +319,7 @@ fn size(dpi: u32) -> (i32, i32) {
 /// 그릴 배율과, 제목 줄까지 더한 창의 크기. 배율이 커서 창이 화면보다 길어지면 다 보이는 만큼만 키운다.
 fn fit(hwnd: HWND, dpi: u32, area: &RECT) -> (u32, (i32, i32)) {
     let mut r = RECT::default();
-    // 제목 줄은 Windows 가 그리므로 화면의 진짜 배율을 따른다
+    // 제목 줄은 Windows가 그리므로 화면의 진짜 배율을 따른다
     let _ = unsafe { AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), GetDpiForWindow(hwnd)) };
     let (across, down) = (r.right - r.left, r.bottom - r.top);
     let dpi = dpi.min(((area.bottom - area.top - down) as f32 * 96.0 / H) as u32);
@@ -326,7 +327,7 @@ fn fit(hwnd: HWND, dpi: u32, area: &RECT) -> (u32, (i32, i32)) {
     (dpi, (w + across, h + down))
 }
 
-/// 제목 줄을 창 바탕과 같은 색으로 맞춘다. Windows 10 은 색을 바꾸지 못해서 기본 모양으로 나온다.
+/// 제목 줄을 창 바탕과 같은 색으로 맞춘다. Windows 10은 색을 바꾸지 못해서 기본 모양으로 나온다.
 fn match_caption(hwnd: HWND) {
     match_theme(hwnd);
     let Some(c) = app(|a| a.theme.sheet) else { return };
