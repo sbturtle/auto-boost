@@ -147,8 +147,9 @@ impl Day {
 /// 다 쓰기 전의 파일
 const HALF: &str = "new.tmp";
 
-fn folder() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AutoBoost").join("records"))
+pub fn folder() -> Option<PathBuf> {
+    let f = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AutoBoost").join("records");
+    Some(f).filter(|f| hooks::mine(f))
 }
 
 fn file(d: Date) -> String {
@@ -177,12 +178,16 @@ pub fn tidy() {
     }
 }
 
-/// 기록을 남김없이 지우고, 지우지 못한 파일을 돌려준다
-fn erase_all() -> Vec<PathBuf> {
+/// 우리가 적은 파일. 다 쓰기 전의 파일도 들어 있다.
+pub fn files() -> Vec<PathBuf> {
     let Some(f) = folder() else { return vec![] };
     let names = days().into_iter().map(file).chain([HALF.to_string()]);
-    // 하나를 못 지워도 나머지는 지운다
-    names.map(|n| f.join(n)).filter(|p| p.exists() && fs::remove_file(p).is_err()).collect()
+    names.map(|n| f.join(n)).filter(|p| p.exists()).collect()
+}
+
+/// 기록을 남김없이 지우고, 지우지 못한 파일을 돌려준다. 하나를 못 지워도 나머지는 지운다.
+fn erase_all() -> Vec<PathBuf> {
+    files().into_iter().filter(|p| fs::remove_file(p).is_err()).collect()
 }
 
 // ---------------------------------------------------------------- 모으기

@@ -219,7 +219,7 @@ impl Names {
             return name.to_string();
         }
         let Some(path) = path_of(p.pid).filter(|p| windowed || !in_windows(p)) else { return WINDOWS.into() };
-        self.files.entry(path).or_insert_with_key(|path| neat(written(path), path)).clone()
+        self.files.entry(path).or_insert_with_key(|path| neat(written(&format!(r"\\?\GLOBALROOT{path}")), path)).clone()
     }
 
     /// 지금 쓰고 있는 앱. 바탕화면이나 작업 표시줄이면 없다.
@@ -274,8 +274,8 @@ fn in_windows(path: &str) -> bool {
 }
 
 /// 실행 파일에 적혀 있는 이름(탐색기 속성의 「파일 설명」)
-fn written(path: &str) -> Option<String> {
-    let path = HSTRING::from(format!(r"\\?\GLOBALROOT{path}"));
+pub fn written(path: &str) -> Option<String> {
+    let path = HSTRING::from(path);
     unsafe {
         let size = GetFileVersionInfoSizeW(&path, None);
         let mut data = vec![0u8; size as usize];
@@ -379,7 +379,7 @@ mod tests {
         let explorer = processes().into_iter().find(|p| p.file == "explorer");
         if let Some(path) = explorer.and_then(|p| path_of(p.pid)) {
             assert!(in_windows(&path), "{path}");
-            assert!(written(&path).is_some(), "{path}");
+            assert!(written(&format!(r"\\?\GLOBALROOT{path}")).is_some(), "{path}");
         }
         assert!(!in_windows(r"\Device\HarddiskVolume3\WindowsApps\x.exe"));
         assert!(!in_windows(r"\Device\HarddiskVolume3\Apps\Windows\x.exe"));

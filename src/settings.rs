@@ -1,6 +1,7 @@
 //! 설정 저장. `%LOCALAPPDATA%\AutoBoost\settings.ini` 에 `이름=값` 으로 둔다.
 
 use crate::boost::Method;
+use crate::hooks;
 use crate::rules::{Field, Rules};
 use std::path::PathBuf;
 
@@ -34,8 +35,9 @@ impl Default for Settings {
     }
 }
 
-fn path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AutoBoost").join("settings.ini"))
+pub fn path() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AutoBoost").join("settings.ini");
+    Some(p).filter(|p| hooks::mine(p))
 }
 
 impl Settings {
