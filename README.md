@@ -69,11 +69,14 @@ cargo build --release   # target\release\AutoBoost.exe
 
 1. `Cargo.toml`의 `version`을 올리고 `cargo build`를 한 번 돌립니다(`Cargo.lock`도 같이 바뀝니다).
 2. `CHANGELOG.md` 맨 위에 `## 1.0.1`처럼 제목을 달고 바뀐 점을 적습니다. 이 내용이 릴리스 설명이 됩니다.
-3. 커밋한 뒤 같은 번호의 태그를 올립니다.
+3. 브랜치를 파서 PR로 올립니다. 시험·빌드와 코드 리뷰가 자동으로 돕니다.
+4. PR을 `main`에 합친 뒤, 합친 `main`에 같은 번호의 태그를 올립니다.
 
 ```powershell
+git switch main
+git pull
 git tag v1.0.1
-git push origin main v1.0.1
+git push origin v1.0.1
 ```
 
 GitHub Actions가 시험·빌드해서 릴리스를 만들고, 이미 쓰고 있는 사람들에게는 하루 안에 전해집니다.
