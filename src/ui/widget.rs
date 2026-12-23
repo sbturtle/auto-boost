@@ -523,47 +523,53 @@ impl App {
 
     /// 물에 떠서 사용률을 지켜보는 오리. 물결을 따라 오르내리며 기울고, 꺼져 있으면 잔다.
     fn draw_duck(&self, g: &Gfx) {
-        const BODY: [(f32, f32); 11] = [
-            (-10.6, -1.5),
-            (-8.0, 3.6),
-            (-1.0, 5.6),
-            (6.5, 4.4),
-            (11.0, -0.6),
-            (13.6, -8.2),
-            (10.4, -7.2),
-            (6.4, -4.6),
-            (1.6, -5.4),
-            (-4.0, -8.6),
-            (-9.2, -6.4),
-        ];
-        const WING: [(f32, f32); 6] = [(-1.6, -1.8), (1.0, 1.4), (5.6, 1.0), (8.6, -2.8), (5.0, -2.6), (1.4, -3.6)];
-        const BEAK: [(f32, f32); 6] =
-            [(-10.6, -13.6), (-13.4, -12.8), (-16.8, -12.4), (-15.6, -10.2), (-12.6, -9.2), (-10.0, -9.8)];
         let water = &self.widget.water;
         let surface = |x: f32| TANK.y(water.level) + water.wave(x / TANK.scale, false) * TANK.scale;
-        let (x0, y0) = (118.0, surface(118.0));
-        let (sin, cos) = ((surface(x0 + 9.0) - surface(x0 - 9.0)) / 18.0).atan().sin_cos();
-        let at = |(x, y): (f32, f32)| (x0 + x * cos - y * sin, y0 + x * sin + y * cos);
-        let shape = |points: &[(f32, f32)], c: Color| {
-            let points: Vec<_> = curve(points).into_iter().map(at).collect();
-            if let Ok(p) = g.path(&points, true) {
-                g.fill_path(&p, c);
-            }
-        };
-        shape(&BEAK, rgb(0xFF8A3D));
-        shape(&BODY, rgb(0xFFD23F));
-        g.dot(at((-5.6, -12.6)), 6.6, rgb(0xFFD23F));
-        shape(&WING, rgb(0xF7B52C));
-        g.dot(at((-4.0, -10.2)), 1.5, alpha(rgb(0xFF7A59), 0.5));
-        if self.watch.is_some() {
-            g.dot(at((-8.0, -13.8)), 1.25, rgb(0x33261D));
-            g.dot(at((-8.4, -14.2)), 0.45, WHITE);
-        } else {
-            let lid = |i: i32| (-8.2 + 1.5 * (i as f32 / 4.0), -13.6 + 0.7 * (1.0 - (i as f32 / 4.0).powi(2)));
-            let points: Vec<_> = (-4..=4).map(lid).map(at).collect();
-            if let Ok(p) = g.path(&points, false) {
-                g.trace(&p, 0.9, rgb(0x33261D));
-            }
+        let x = 118.0;
+        let tilt = ((surface(x + 9.0) - surface(x - 9.0)) / 18.0).atan();
+        duck(g, (x, surface(x)), tilt, (1.0, 1.0), self.watch.is_some());
+    }
+}
+
+/// 물에 뜬 오리. `at` 은 물에 닿는 자리다. 가로 크기가 음수면 오른쪽을 본다. 깨어 있지 않으면 눈을 감는다.
+pub fn duck(g: &Gfx, (x0, y0): (f32, f32), tilt: f32, (w, h): (f32, f32), awake: bool) {
+    const BODY: [(f32, f32); 11] = [
+        (-10.6, -1.5),
+        (-8.0, 3.6),
+        (-1.0, 5.6),
+        (6.5, 4.4),
+        (11.0, -0.6),
+        (13.6, -8.2),
+        (10.4, -7.2),
+        (6.4, -4.6),
+        (1.6, -5.4),
+        (-4.0, -8.6),
+        (-9.2, -6.4),
+    ];
+    const WING: [(f32, f32); 6] = [(-1.6, -1.8), (1.0, 1.4), (5.6, 1.0), (8.6, -2.8), (5.0, -2.6), (1.4, -3.6)];
+    const BEAK: [(f32, f32); 6] =
+        [(-10.6, -13.6), (-13.4, -12.8), (-16.8, -12.4), (-15.6, -10.2), (-12.6, -9.2), (-10.0, -9.8)];
+    let (sin, cos) = tilt.sin_cos();
+    let at = |(x, y): (f32, f32)| (x0 + x * w * cos - y * h * sin, y0 + x * w * sin + y * h * cos);
+    let shape = |points: &[(f32, f32)], c: Color| {
+        let points: Vec<_> = curve(points).into_iter().map(at).collect();
+        if let Ok(p) = g.path(&points, true) {
+            g.fill_path(&p, c);
+        }
+    };
+    shape(&BEAK, rgb(0xFF8A3D));
+    shape(&BODY, rgb(0xFFD23F));
+    g.dot(at((-5.6, -12.6)), 6.6 * h, rgb(0xFFD23F));
+    shape(&WING, rgb(0xF7B52C));
+    g.dot(at((-4.0, -10.2)), 1.5 * h, alpha(rgb(0xFF7A59), 0.5));
+    if awake {
+        g.dot(at((-8.0, -13.8)), 1.25 * h, rgb(0x33261D));
+        g.dot(at((-8.4, -14.2)), 0.45 * h, WHITE);
+    } else {
+        let lid = |i: i32| (-8.2 + 1.5 * (i as f32 / 4.0), -13.6 + 0.7 * (1.0 - (i as f32 / 4.0).powi(2)));
+        let points: Vec<_> = (-4..=4).map(lid).map(at).collect();
+        if let Ok(p) = g.path(&points, false) {
+            g.trace(&p, 0.9 * h, rgb(0x33261D));
         }
     }
 }

@@ -14,6 +14,20 @@ mod on {
     pub fn memory() -> Option<f64> {
         fs::read_to_string(dir()?.join("memory")).ok()?.trim().parse().ok()
     }
+    pub fn cpu() -> Option<f64> {
+        fs::read_to_string(dir()?.join("cpu")).ok()?.trim().parse().ok()
+    }
+    /// `today` 파일에 적힌 날(년 월 일)로 여긴다
+    pub fn today() -> Option<crate::sys::Date> {
+        let text = fs::read_to_string(dir()?.join("today")).ok()?;
+        let n: Vec<u16> = text.split_whitespace().map(|n| n.parse().ok()).collect::<Option<_>>()?;
+        let [y, m, d] = n[..] else { return None };
+        Some(crate::sys::Date(y, m, d))
+    }
+    /// 사용자가 쓰고 있는 앱 대신 `app` 파일에 적힌 앱을 쓰는 것으로 본다. 파일이 없으면 아무 앱도 쓰지 않는 것이다.
+    pub fn front_app() -> Option<Option<String>> {
+        Some(fs::read_to_string(dir()?.join("app")).ok().map(|s| s.trim().to_string()))
+    }
     pub fn dark() -> Option<bool> {
         Some(dir()?.join("dark").exists())
     }
@@ -94,6 +108,15 @@ mod on {
     use windows::Win32::Foundation::RECT;
 
     pub fn memory() -> Option<f64> {
+        None
+    }
+    pub fn cpu() -> Option<f64> {
+        None
+    }
+    pub fn today() -> Option<crate::sys::Date> {
+        None
+    }
+    pub fn front_app() -> Option<Option<String>> {
         None
     }
     pub fn dark() -> Option<bool> {

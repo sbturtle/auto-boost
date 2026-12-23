@@ -2,9 +2,11 @@
 
 #![windows_subsystem = "windows"]
 
+mod apps;
 mod boost;
 mod gfx;
 mod hooks;
+mod record;
 mod rules;
 mod settings;
 mod sys;

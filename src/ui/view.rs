@@ -1,7 +1,8 @@
 //! 화면 배치와 그리기. 상태(App)는 읽기만 한다.
 //!
-//! 위쪽은 메모리를 물 높이로 보여 주는 수조, 아래쪽은 설정을 담은 판이다.
+//! 위쪽은 메모리를 물 높이로 보여 주는 수조, 아래쪽은 설정을 담은 판이다. 앱 기록(`page.rs`)을 열면 판의 내용이 바뀐다.
 
+use super::page::chevron;
 use super::*;
 use crate::gfx::{alpha, mix, rect, rgb, Align, Color, Font, Gfx, Path, Rect};
 
@@ -55,6 +56,7 @@ impl App {
             Ctl::Minimize => rect(W - 88.0, 0.0, 44.0, 36.0),
             Ctl::Close => rect(W - 44.0, 0.0, 44.0, 36.0),
             Ctl::Power => rect(R - 92.0, 182.0, 92.0, 44.0),
+            Ctl::Records => rect(R - 92.0, 230.0, 92.0, 26.0),
             Ctl::Value(Field::Threshold) => rect(R - 152.0, level_y(self.s.rules.threshold as f32) - 16.0, 152.0, 32.0),
             Ctl::Value(Field::Every) => chip(CHIP_X, 0),
             Ctl::Value(Field::SlowAfter) => chip(CHIP_X, 1),
@@ -71,6 +73,7 @@ impl App {
             Ctl::Entry => pop,
             Ctl::Minus => rect(pop.x + 7.0, pop.y + 7.0, 38.0, 38.0),
             Ctl::Plus => rect(pop.x + pop.w - 45.0, pop.y + 7.0, 38.0, 38.0),
+            c => self.page_area(c),
         }
     }
 
@@ -88,32 +91,32 @@ impl App {
 
 /// 짝으로 된 색은 (위, 아래)다.
 pub struct Theme {
-    sheet: Color,
-    panel: Color,
-    text: Color,
-    sub: Color,
-    off: Color,
-    track: Color,
+    pub sheet: Color,
+    pub panel: Color,
+    pub text: Color,
+    pub sub: Color,
+    pub off: Color,
+    pub track: Color,
     /// 고르는 칸이 놓이는 오목한 바탕
-    well: Color,
-    chip: Color,
-    chip_hot: Color,
-    chip_off: Color,
+    pub well: Color,
+    pub chip: Color,
+    pub chip_hot: Color,
+    pub chip_off: Color,
     pub blue: Color,
-    blue_text: Color,
+    pub blue_text: Color,
     /// 바탕 위에 떠 있는 것(조절 판, 고른 칸)
-    float: Color,
-    pressed: Color,
-    bad: Color,
-    air: (Color, Color),
-    air_off: (Color, Color),
-    water: (Color, Color),
-    water_off: (Color, Color),
+    pub float: Color,
+    pub pressed: Color,
+    pub bad: Color,
+    pub air: (Color, Color),
+    pub air_off: (Color, Color),
+    pub water: (Color, Color),
+    pub water_off: (Color, Color),
     /// 기준선을 넘어온 물
-    over: (Color, Color),
+    pub over: (Color, Color),
     /// 물 밖 글자
-    dry: Color,
-    dry_off: Color,
+    pub dry: Color,
+    pub dry_off: Color,
 }
 
 pub const WHITE: Color = rgb(0xFFFFFF);
@@ -287,9 +290,13 @@ impl App {
         }
         g.fill(rect(0.0, SHEET, W, H - SHEET + CURVE), CURVE, self.theme.sheet);
         if g.sees(rect(0.0, TANK_END, W, H - TANK_END)) {
-            self.draw_now(g);
-            self.draw_timer(g);
-            self.draw_options(g);
+            if self.page.open {
+                self.draw_page(g);
+            } else {
+                self.draw_now(g);
+                self.draw_timer(g);
+                self.draw_options(g);
+            }
         }
         if let (true, None, Some(c)) = (self.ring, &self.edit, self.focus) {
             let a = self.area(c).grow(3.0);
@@ -365,16 +372,34 @@ impl App {
             }
         }
 
-        let a = self.area(Ctl::Value(Field::Threshold));
-        g.dots((L + 1.0, a.mid().1), (a.x - 8.0, a.mid().1), 2.0, soft);
-
         let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
         let n = format!("{:.0}", self.mem.percent);
-        g.text(&n, rect(L - 2.0, 141.0, 200.0, 110.0), Font::Huge, Align::Left, ink);
+        g.text(&n, rect(L - 2.0, 127.0, 200.0, 110.0), Font::Huge, Align::Left, ink);
         let x = L + g.width(&n, Font::Huge) + 3.0;
-        g.text("%", rect(x, 194.0, 50.0, 40.0), Font::Unit, Align::Left, ink);
+        g.text("%", rect(x, 180.0, 50.0, 40.0), Font::Unit, Align::Left, ink);
+        // 기준선이 낮으면 숫자를 지나지 않고 그 옆에서 시작한다
+        let a = self.area(Ctl::Value(Field::Threshold));
+        let y = a.mid().1;
+        g.dots((if y > 144.0 { x + 6.0 } else { L + 1.0 }, y), (a.x - 8.0, y), 2.0, soft);
+
         let used = format!("{:.1}GB 중 {:.1}GB 사용 중", gb(self.mem.total), gb(self.mem.used));
-        g.text(&used, rect(L, 231.0, 240.0, 20.0), Font::Label, Align::Left, soft);
+        g.text(&used, rect(L, 217.0, 240.0, 20.0), Font::Label, Align::Left, soft);
+        let cpu = self.cpu.percent.map_or("…".into(), |p| format!("{p:.0}%"));
+        let temp = self.temp.map_or("재는 중…".into(), |b| match gb(b) {
+            v if v < 0.95 => format!("{:.0}MB", v * 1024.0),
+            v => format!("{v:.1}GB"),
+        });
+        g.text(&format!("CPU {cpu} · 임시 파일 {temp}"), rect(L, 236.0, 240.0, 20.0), Font::Label, Align::Left, soft);
+
+        let (a, open) = (self.area(Ctl::Records), self.page.open);
+        let (words, d) = if open { ("돌아가기", -1.0) } else { ("앱 기록", 1.0) };
+        let w = g.width(words, Font::Label);
+        if self.hover == Some(Ctl::Records) {
+            g.fill(a, 13.0, alpha(ink, if self.down == Some(Ctl::Records) { 0.24 } else { 0.14 }));
+        }
+        let (x, y) = a.mid();
+        g.text(words, rect(x - w / 2.0 - d * 6.0, a.y, w + 2.0, a.h), Font::Label, Align::Left, ink);
+        chevron(g, (x + d * (w / 2.0 + 4.0), y + 0.5), d, ink);
     }
 
     /// 기준선 오른쪽 손잡이. 위아래로 끌거나 눌러서 바꾼다.
@@ -627,7 +652,7 @@ impl App {
         g.text(&foot, rect(0.0, 690.0, W, 20.0), Font::Small, Align::Center, color);
     }
 
-    fn draw_switch(&self, g: &Gfx, c: Ctl, k: f32) {
+    pub fn draw_switch(&self, g: &Gfx, c: Ctl, k: f32) {
         let t = &self.theme;
         let a = self.area(c);
         let hot = if self.hover == Some(c) { 0.12 } else { 0.0 };

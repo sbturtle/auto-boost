@@ -1,6 +1,7 @@
 //! 창과 트레이 메뉴. 상태(App)는 창 스레드에서만 만지고, 정리 작업만 다른 스레드에서 돈다.
-//! 창의 배치와 그리기는 `ui/view.rs`, 작은 위젯은 `ui/widget.rs` 에 있다.
+//! 창의 배치와 그리기는 `ui/view.rs`, 앱 기록 화면은 `ui/page.rs`, 작은 위젯은 `ui/widget.rs` 에 있다.
 
+mod page;
 mod view;
 mod water;
 mod widget;
@@ -8,11 +9,13 @@ mod widget;
 use crate::boost::{self, Method, Outcome};
 use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
+use crate::record::{By, Recorder};
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
 use crate::settings::Settings;
-use crate::sys::{self, Memory};
+use crate::sys::{self, Cpu, Memory};
 use crate::tray::{icon, Tray};
 use crate::update::{self, Found, Version};
+use page::Page;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -61,16 +64,32 @@ enum Ctl {
     Widget,
     Autostart,
     Update,
+    /// 앱 기록 화면을 여닫는다
+    Records,
+    // 앱 기록 화면
+    Older,
+    Newer,
+    Rank(By),
+    Record,
+    Erase,
     // 값을 눌렀을 때 뜨는 조절 판
     Minus,
     Plus,
     Entry,
 }
 
-/// Tab 으로 옮겨 다니는 순서
-const FOCUS: [Ctl; 14] = [
+/// Tab 으로 옮겨 다니는 순서. 지금 화면에 없는 것은 `enabled` 가 걸러 낸다.
+const FOCUS: [Ctl; 22] = [
     Ctl::Power,
     Ctl::Value(Field::Threshold),
+    Ctl::Records,
+    Ctl::Older,
+    Ctl::Newer,
+    Ctl::Rank(By::Time),
+    Ctl::Rank(By::Memory),
+    Ctl::Rank(By::Cpu),
+    Ctl::Erase,
+    Ctl::Record,
     Ctl::Now,
     Ctl::Value(Field::Every),
     Ctl::Value(Field::SlowAfter),
@@ -107,6 +126,8 @@ struct Drag {
 enum News {
     Boosted(Outcome),
     Found(Option<Found>),
+    /// 임시 파일의 용량
+    Temp(u64),
     Switched(bool),
 }
 
@@ -137,6 +158,13 @@ struct App {
     /// 마지막 부스트가 끝난 때(PC 가 깨어 있던 시간)
     boosted_at: u64,
     mem: Memory,
+    cpu: Cpu,
+    /// 임시 파일의 용량. 아직 재지 못했으면 없다.
+    temp: Option<u64>,
+    /// 임시 파일을 재기 시작한 때
+    temp_at: Option<u64>,
+    recorder: Recorder,
+    page: Page,
     autostart: bool,
     update: Update,
     /// 새 버전을 물어보고 답을 기다리는 중
@@ -157,8 +185,8 @@ struct App {
     drag: Option<Drag>,
     /// 마지막으로 휠을 굴린 값과 자리. 기준선이 마우스 밑에서 빠져나가도 이어서 굴릴 수 있게 한다.
     wheel: Option<(Field, f32, f32)>,
-    /// 스위치 손잡이 위치(0=끔, 1=켬): 전원, 늦추기, 끄기, 시작 프로그램, 자동 업데이트, 위젯
-    knobs: [f32; 6],
+    /// 스위치 손잡이 위치(0=끔, 1=켬): 전원, 늦추기, 끄기, 시작 프로그램, 자동 업데이트, 위젯, 앱 기록
+    knobs: [f32; 7],
     water: Water,
     last_frame: Option<Instant>,
     widget: Widget,
@@ -188,6 +216,11 @@ impl App {
             last: None,
             boosted_at: 0,
             mem: sys::memory(),
+            cpu: Cpu::default(),
+            temp: None,
+            temp_at: None,
+            recorder: Recorder::new(),
+            page: Page::new(),
             autostart: sys::autostart(),
             update: Update::Unknown,
             asking: false,
@@ -204,7 +237,7 @@ impl App {
             edit: None,
             drag: None,
             wheel: None,
-            knobs: [0.0; 6],
+            knobs: [0.0; 7],
             water: Water::at(0.0),
             last_frame: None,
             widget,
@@ -213,6 +246,9 @@ impl App {
         };
         if a.s.on && a.stopped_at.is_none() {
             a.watch = Some(Watch::start(sys::awake_ms()));
+        }
+        if a.s.record {
+            a.recorder.start();
         }
         a.rest();
         a.arm();
@@ -246,9 +282,10 @@ impl App {
         let _ = unsafe { InvalidateRect(self.hwnd, Some(&r), false) };
     }
 
-    fn switches(&self) -> [bool; 6] {
+    fn switches(&self) -> [bool; 7] {
         let r = &self.s.rules;
-        [self.watch.is_some(), r.slow_on, r.stop_on, self.autostart, self.s.update, self.s.widget]
+        let s = &self.s;
+        [self.watch.is_some(), r.slow_on, r.stop_on, self.autostart, s.update, s.widget, s.record]
     }
 
     fn open(&self) -> bool {
@@ -399,6 +436,7 @@ impl App {
         }
         (self.update, self.skip) = (Update::Switching, Some(new));
         self.stop_timer(CHECK);
+        self.recorder.stop(); // 새 프로그램이 이어서 적는다
         let stopped_at = self.stopped_at.clone();
         self.behind(move || News::Switched(update::switch(stopped_at)));
     }
@@ -417,15 +455,25 @@ impl App {
         match news {
             News::Boosted(r) => {
                 self.boosting = false;
+                if r.error.is_none() {
+                    self.recorder.boosted();
+                }
                 self.last = Some((sys::clock_hhmm(), r));
                 self.boosted_at = sys::awake_ms();
                 self.measure();
                 self.switch_if_idle();
             }
             News::Found(r) => self.found(r),
+            News::Temp(size) => {
+                self.temp = Some(size);
+                self.redraw();
+            }
             News::Switched(true) => return true,
             News::Switched(false) => {
                 self.update = Update::Reverted;
+                if self.s.record {
+                    self.recorder.start();
+                }
                 self.arm();
                 self.redraw();
             }
@@ -436,8 +484,19 @@ impl App {
     /// 메모리를 다시 재고 트레이와 화면에 알린다
     fn measure(&mut self) {
         self.mem = sys::memory();
+        self.cpu.measure();
+        self.look_again();
         self.refresh_tray();
         self.animate();
+    }
+
+    /// 임시 파일은 한나절에 한 번만 잰다
+    fn weigh_temp(&mut self) {
+        let now = sys::awake_ms();
+        if self.temp_at.is_none_or(|at| now - at > 12 * 60 * MINUTE) {
+            self.temp_at = Some(now);
+            self.behind(|| News::Temp(sys::temp_size()));
+        }
     }
 
     fn refresh_tray(&mut self) {
@@ -465,6 +524,7 @@ impl App {
     /// 움직임 없이 제자리에 둔다
     fn rest(&mut self) {
         self.knobs = self.switches().map(|on| on as u8 as f32);
+        self.page.grown = 1.0;
         let level = self.mem.percent as f32;
         self.water.settle(level);
         self.widget.water.settle(level);
@@ -514,6 +574,7 @@ impl App {
         for (k, goal) in self.knobs.iter_mut().zip(goals) {
             sliding |= near(k, goal, 16.0 * dt, 0.01);
         }
+        sliding |= near(&mut self.page.grown, 1.0, 9.0 * dt, 0.004);
         let mut next = sliding.then_some(15);
         let mut sooner = |wait: Option<u32>| next = [next, wait].into_iter().flatten().min();
         if self.open() {
@@ -552,10 +613,13 @@ impl App {
 
     fn enabled(&self, c: Ctl) -> bool {
         match c {
+            Ctl::Minus | Ctl::Plus | Ctl::Entry => self.edit.is_some(),
+            Ctl::Minimize | Ctl::Close | Ctl::Power | Ctl::Value(Field::Threshold) | Ctl::Records => true,
+            Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_enabled(c),
+            _ if self.page.open => false,
             Ctl::Value(Field::SlowAfter | Field::SlowEvery) => self.s.rules.slow_on,
             Ctl::Value(Field::StopAfter) => self.s.rules.stop_on,
             Ctl::Now => !self.boosting,
-            Ctl::Minus | Ctl::Plus | Ctl::Entry => self.edit.is_some(),
             _ => true,
         }
     }
@@ -620,6 +684,7 @@ impl App {
             Ctl::Widget => self.set_widget(!self.s.widget),
             Ctl::Now => self.boost(false),
             Ctl::Value(f) => self.edit(f),
+            Ctl::Records | Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_activate(c),
             // 창 단추는 상태를 놓은 뒤에 창 함수가 처리한다. −/+ 는 누르는 순간 이미 움직였다.
             Ctl::Minimize | Ctl::Close | Ctl::Minus | Ctl::Plus | Ctl::Entry => {}
         }
@@ -639,6 +704,7 @@ impl App {
             Some(Ctl::Entry) => {}
             down => {
                 self.commit();
+                self.calm(down);
                 self.focus = down.filter(|c| FOCUS.contains(c));
                 if down == Some(Ctl::Value(Field::Threshold)) {
                     self.drag = Some(Drag { from_y: y, from: self.s.rules.threshold, moved: false });
@@ -723,6 +789,7 @@ impl App {
         match vk {
             VK_TAB => {
                 self.commit();
+                self.calm(None);
                 let usable: Vec<Ctl> = FOCUS.into_iter().filter(|&c| self.enabled(c)).collect();
                 let n = usable.len();
                 let at = self.focus.and_then(|f| usable.iter().position(|&c| c == f));
@@ -749,6 +816,7 @@ impl App {
                 }
             }
             VK_ESCAPE if self.edit.is_some() => self.edit = None,
+            VK_ESCAPE if self.page.open => self.open_page(false),
             VK_ESCAPE => return true,
             _ => {}
         }
@@ -942,6 +1010,8 @@ fn show(hwnd: HWND, from_widget: bool) {
         }
         app(|a| {
             a.mem = sys::memory();
+            a.cpu.measure();
+            a.weigh_temp();
             a.autostart = sys::autostart();
             if !was_open {
                 // 열 때마다 바닥에서부터 물이 차오른다
@@ -974,6 +1044,7 @@ fn hide(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     app(|a| {
         a.commit();
+        a.page.open = false;
         a.hover = None;
         a.buffer = None;
         if !a.widget.shown {
@@ -1235,13 +1306,18 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             app(|a| a.arm());
             false
         }
-        WM_ENDSESSION if w.0 != 0 => app(|a| a.save()).is_some(),
+        WM_ENDSESSION if w.0 != 0 => app(|a| {
+            a.recorder.save();
+            a.save()
+        })
+        .is_some(),
         WM_DESTROY => {
             app(|a| {
                 // 새 버전에 넘긴 뒤라면 그쪽에서 바꾼 설정을 덮어쓰지 않는다
                 if a.update != Update::Switching {
                     a.save();
                 }
+                a.recorder.stop();
                 a.tray.remove();
             });
             unsafe { PostQuitMessage(0) };

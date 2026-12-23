@@ -7,7 +7,7 @@ use std::mem::ManuallyDrop;
 use std::ptr;
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -74,7 +74,7 @@ fn pt((x, y): (f32, f32)) -> D2D_POINT_2F {
 
 // ---------------------------------------------------------------- 글꼴
 
-/// 화면에 쓰는 글자만 남긴 Pretendard. `assets/make_font.py` 로 만든다.
+/// 화면에 쓰는 글자만 남긴 Pretendard. 앱 이름에 쓰는 600 굵기에는 자주 쓰는 한글이 다 있다. `assets/make_font.py` 로 만든다.
 const FACES: [&[u8]; 3] = [
     include_bytes!("../assets/font-500.otf"),
     include_bytes!("../assets/font-600.otf"),
@@ -102,10 +102,12 @@ pub enum Font {
     Big,
     BigUnit,
     Tiny,
+    /// 앱 이름
+    Name,
 }
 
 /// 굵기, 크기, 글자 사이
-const STYLES: [(i32, f32, f32); 10] = [
+const STYLES: [(i32, f32, f32); 11] = [
     (700, 84.0, -3.4),
     (600, 34.0, 0.0),
     (700, 17.0, -0.2),
@@ -116,6 +118,7 @@ const STYLES: [(i32, f32, f32); 10] = [
     (700, 34.0, -1.2),
     (600, 17.0, 0.0),
     (600, 12.5, -0.1),
+    (600, 15.0, 0.0),
 ];
 
 #[derive(Clone, Copy)]
@@ -177,6 +180,8 @@ pub struct Gfx {
     loader: IDWriteInMemoryFontFileLoader,
     fonts: Vec<IDWriteTextFormat>,
     tabular: IDWriteTypography,
+    /// 앱 이름을 적는 글꼴
+    names: IDWriteFont,
     /// 이번에 다시 그리는 곳
     dirty: Cell<Rect>,
 }
@@ -244,6 +249,13 @@ impl Gfx {
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 fonts.push(f);
             }
+            let (mut at, mut found) = (0, BOOL(0));
+            faces.FindFamilyName(FAMILY, &mut at, &mut found)?;
+            let names = faces.GetFontFamily(at)?.GetFirstMatchingFont(
+                DWRITE_FONT_WEIGHT(STYLES[Font::Name as usize].0),
+                DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            )?;
             // 1초마다 바뀌는 줄은 숫자 폭을 같게 해서 글자가 흔들리지 않게 한다
             let tabular = write.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE {
@@ -262,7 +274,7 @@ impl Gfx {
                 DWRITE_GRID_FIT_MODE_DEFAULT,
             )?);
             let dirty = Cell::new(rect(0.0, 0.0, 0.0, 0.0));
-            Ok(Gfx { d2d, target, brush, round, dashed, write, loader, fonts, tabular, dirty })
+            Ok(Gfx { d2d, target, brush, round, dashed, write, loader, fonts, tabular, names, dirty })
         }
     }
 
@@ -492,13 +504,37 @@ impl Gfx {
         if !self.sees(r) {
             return;
         }
-        let Ok(l) = self.layout(s, font, r.w, r.h) else { return };
+        if let Ok(l) = self.layout(s, font, r.w, r.h) {
+            self.write_down(&l, r, align, c);
+        }
+    }
+
+    /// 앱 이름. 길면 끝을 … 로 줄인다.
+    pub fn name(&self, s: &str, r: Rect, c: Color) {
+        let short = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+        let whole = DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX };
+        let has = |c: char| unsafe { self.names.HasCharacter(c as u32) }.is_ok_and(|b| b.as_bool());
+        let suit = |l: &IDWriteTextLayout| unsafe {
+            // 글꼴에 없는 글자가 있으면 한 이름에 두 글꼴이 섞이지 않게 통째로 바꾼다
+            if !s.chars().all(has) {
+                l.SetFontCollection(None, whole)?;
+                l.SetFontFamilyName(w!("Malgun Gothic"), whole)?;
+            }
+            l.SetTrimming(&short, &self.write.CreateEllipsisTrimmingSign(&self.fonts[Font::Name as usize])?)
+        };
+        if let Ok(l) = self.layout(s, Font::Name, r.w, r.h) {
+            let _ = suit(&l);
+            self.write_down(&l, r, Align::Left, c);
+        }
+    }
+
+    fn write_down(&self, l: &IDWriteTextLayout, r: Rect, align: Align, c: Color) {
         unsafe {
             let _ = l.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
             });
-            self.target.DrawTextLayout(pt((r.x, r.y)), &l, self.ink(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.target.DrawTextLayout(pt((r.x, r.y)), l, self.ink(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
     }
 
@@ -526,8 +562,14 @@ mod tests {
     #[test]
     fn font_has_every_letter_on_screen() {
         let have = include_str!("../assets/font-glyphs.txt");
-        let sources =
-            [include_str!("ui.rs"), include_str!("ui/view.rs"), include_str!("ui/widget.rs"), include_str!("boost.rs")];
+        let sources = [
+            include_str!("ui.rs"),
+            include_str!("ui/page.rs"),
+            include_str!("ui/view.rs"),
+            include_str!("ui/widget.rs"),
+            include_str!("boost.rs"),
+            include_str!("apps.rs"),
+        ];
         for source in sources {
             let code = source.lines().filter(|line| !line.trim_start().starts_with("//"));
             for c in code.flat_map(|line| line.split('"').skip(1).step_by(2)).flat_map(str::chars) {
