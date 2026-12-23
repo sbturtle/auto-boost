@@ -44,7 +44,7 @@ impl Page {
 impl App {
     /// 기록한 적이 없어서 소개만 보이는지
     fn invites(&self) -> bool {
-        !self.s.record && !self.recorder.stuck && self.page.past.is_empty() && self.page.day.is_empty()
+        !self.s.record && !self.recorder.stuck() && self.page.past.is_empty() && self.page.day.is_empty()
     }
 
     pub fn page_area(&self, c: Ctl) -> Rect {
@@ -69,7 +69,7 @@ impl App {
                 Ctl::Older => p.at() > 0,
                 Ctl::Newer => p.at() < p.past.len(),
                 Ctl::Rank(_) => !self.invites(),
-                Ctl::Erase => self.recorder.stuck || !(p.past.is_empty() && p.day.is_empty()),
+                Ctl::Erase => self.recorder.stuck() || !(p.past.is_empty() && p.day.is_empty()),
                 _ => true,
             }
     }
@@ -123,6 +123,7 @@ impl App {
         if !self.page.open {
             return;
         }
+        self.recorder.recheck();
         let today = sys::today();
         self.page.past = days().into_iter().filter(|d| *d < today).collect();
         // 보고 있던 날이 30일이 지나 지워졌으면 오늘로 돌아온다
@@ -140,7 +141,7 @@ impl App {
     // --- 그리기 ---
 
     pub fn draw_page(&self, g: &Gfx) {
-        if self.recorder.stuck {
+        if self.recorder.stuck() {
             let foot = rect(0.0, 690.0, W, 20.0);
             g.text("지우지 못한 기록이 있어요. 다시 눌러 주세요", foot, Font::Small, Align::Center, self.theme.bad);
         }
@@ -245,7 +246,7 @@ impl App {
             g.text(words, a, Font::Label, Align::Center, ink);
         }
         self.draw_switch(g, Ctl::Record, self.knobs[6]);
-        if !self.recorder.stuck {
+        if !self.recorder.stuck() {
             let foot = rect(0.0, 690.0, W, 20.0);
             g.text("이 PC에만 저장하고 30일이 지나면 지워요", foot, Font::Small, Align::Center, t.sub);
         }
@@ -260,7 +261,7 @@ impl App {
         let line = |y: f32, s: &str, font, c| g.text(s, rect(0.0, y, W, 24.0), font, Align::Center, c);
         line(418.0, "오늘 가장 많이 쓴 앱은 뭘까요?", Font::Head, t.text);
         line(448.0, "앱마다 쓴 시간과 메모리, CPU를 하루씩 모아 보여 드려요", Font::Small, t.sub);
-        line(482.0, "앱 이름과 사용량, 메모리가 가장 찬 때, 부스트 횟수만 저장해요", Font::Small, t.sub);
+        line(482.0, "앱 이름과 사용량, 메모리 최고치와 시각, 부스트 횟수만 저장해요", Font::Small, t.sub);
         line(502.0, "창 제목이나 연 파일은 보지 않고, 어디로도 보내지 않아요", Font::Small, t.sub);
         let a = self.area(Ctl::Record);
         let shade = if self.hover == Some(Ctl::Record) { 0.08 } else { 0.0 };

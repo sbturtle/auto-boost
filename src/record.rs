@@ -56,9 +56,9 @@ impl Day {
         Day { date, ..Default::default() }
     }
 
-    /// 보여 줄 앱이 없는지
+    /// 적은 것이 하나도 없는지. 앱보다 메모리 최고치나 부스트를 먼저 적을 때도 있다.
     pub fn is_empty(&self) -> bool {
-        self.apps.is_empty()
+        *self == Day::on(self.date)
     }
 
     /// 많이 쓴 차례로 `n` 개. 값은 시간(초), 평균 메모리(MB), 평균 CPU(%)다.
@@ -169,12 +169,12 @@ pub fn tidy() {
     }
 }
 
-/// 기록을 남김없이 지운다. 지우지 못한 것이 있으면 false.
-fn erase_all() -> bool {
-    let Some(f) = folder() else { return true };
+/// 기록을 남김없이 지우고, 지우지 못한 파일을 돌려준다
+fn erase_all() -> Vec<PathBuf> {
+    let Some(f) = folder() else { return vec![] };
     let names = days().into_iter().map(file).chain([HALF.to_string()]);
     // 하나를 못 지워도 나머지는 지운다
-    names.map(|n| f.join(n)).filter(|p| p.exists() && fs::remove_file(p).is_err()).count() == 0
+    names.map(|n| f.join(n)).filter(|p| p.exists() && fs::remove_file(p).is_err()).collect()
 }
 
 // ---------------------------------------------------------------- 모으기
@@ -190,14 +190,14 @@ pub struct Recorder {
     book: Arc<Mutex<Book>>,
     /// 놓으면 스레드가 끝난다
     running: Option<Sender<()>>,
-    /// 「모두 지우기」로 지우지 못한 파일이 남아 있다
-    pub stuck: bool,
+    /// 「모두 지우기」로 지우지 못한 파일
+    left: Vec<PathBuf>,
 }
 
 impl Recorder {
     pub fn new() -> Self {
         let book = Book { day: Day::load(sys::today()), turn: 0 };
-        Recorder { book: Arc::new(Mutex::new(book)), running: None, stuck: false }
+        Recorder { book: Arc::new(Mutex::new(book)), running: None, left: vec![] }
     }
 
     fn book(&self) -> MutexGuard<'_, Book> {
@@ -224,14 +224,14 @@ impl Recorder {
                     return;
                 }
                 // 그사이 쓴 양은 재기 시작한 날의 몫이다
-                let percent = seen.write(&mut b.day);
-                let today = sys::today();
-                if b.day.date != today {
+                let (percent, (date, time)) = seen.write(&mut b.day);
+                // 메모리는 잰 날의 몫이다. 재는 사이에 자정이 지났으면 다음 차례에 날을 넘긴다.
+                if b.day.date != date {
                     b.day.save();
                     // 시간대를 바꾸면 이미 기록한 날로 돌아갈 수도 있다
-                    b.day = Day::load(today);
+                    b.day = Day::load(date);
                 }
-                b.day.fill(percent, sys::clock_hhmm());
+                b.day.fill(percent, time);
                 if n % 30 == 0 {
                     b.day.save();
                 }
@@ -275,13 +275,23 @@ impl Recorder {
         let on = self.running.take().is_some();
         let mut b = self.book();
         b.turn += 1;
-        let done = erase_all();
+        let left = erase_all();
         b.day = Day::load(sys::today()); // 지우지 못했으면 아직 남아 있다
         drop(b);
-        self.stuck = !done;
+        self.left = left;
         if on {
             self.start();
         }
+    }
+
+    /// 「모두 지우기」로 지우지 못한 파일이 남아 있는지
+    pub fn stuck(&self) -> bool {
+        !self.left.is_empty()
+    }
+
+    /// 지우지 못했던 파일이 그사이 지워졌는지 다시 본다
+    pub fn recheck(&mut self) {
+        self.left.retain(|f| f.exists());
     }
 }
 
@@ -302,6 +312,8 @@ struct Seen {
     apps: HashMap<String, (f64, f64)>,
     room: f64,
     percent: f64,
+    /// `percent` 를 잰 날과 시각
+    when: (Date, String),
 }
 
 impl Pen {
@@ -313,7 +325,7 @@ impl Pen {
     }
 
     fn look(&mut self) -> Seen {
-        let mut seen = Seen { percent: sys::memory().percent, ..Default::default() };
+        let mut seen = Seen { percent: sys::memory().percent, when: sys::date_time(), ..Default::default() };
         let now = sys::awake_ms();
         let passed = now - std::mem::replace(&mut self.at, now);
         let list = processes();
@@ -334,8 +346,8 @@ impl Pen {
 }
 
 impl Seen {
-    /// 쓴 양을 더하고, 지금 메모리 사용률을 돌려준다
-    fn write(self, d: &mut Day) -> f64 {
+    /// 쓴 양을 더하고, 메모리 사용률과 그것을 잰 때를 돌려준다
+    fn write(self, d: &mut Day) -> (f64, (Date, String)) {
         if let Some((name, seconds)) = self.front {
             d.apps.entry(name).or_default().front += seconds;
         }
@@ -345,7 +357,7 @@ impl Seen {
             let u = d.apps.entry(name).or_default();
             (u.cpu, u.memory) = (u.cpu + cpu, u.memory + memory);
         }
-        self.percent
+        (self.percent, self.when)
     }
 }
 
@@ -358,7 +370,7 @@ mod tests {
             front: Some((front.into(), 10.0)),
             apps: apps.iter().map(|a| (a.0.into(), (a.1, a.2))).collect(),
             room: 240.0, // 4코어 60초
-            percent: 0.0,
+            ..Default::default()
         }
     }
 
@@ -387,6 +399,10 @@ mod tests {
         d.boosts = 3;
         assert_eq!(Day::parse(d.date, &d.format()), d);
         assert_eq!(Day::parse(d.date, &Day::on(d.date).format()), Day::on(d.date));
+        // 앱을 재기 전에 메모리 최고치나 부스트만 적은 날도 저장할 것이 있다
+        assert!(Day::on(d.date).is_empty());
+        assert!(!Day { peak: d.peak.clone(), ..Day::on(d.date) }.is_empty());
+        assert!(!Day { boosts: 1, ..Day::on(d.date) }.is_empty());
         // 깨진 줄은 버리고 나머지는 살린다
         let bad = "samples=x\napp=1,2\napp=NaN,1,1,가\napp=-3,1,1,나\napp=5,1,1,\napp=5,0,0,다\n쓰레기";
         assert_eq!(Day::parse(d.date, bad).top(By::Time, 5), [("다", 5.0)]);

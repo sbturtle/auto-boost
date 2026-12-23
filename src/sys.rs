@@ -119,14 +119,19 @@ impl Date {
     }
 }
 
-pub fn today() -> Date {
+/// 오늘 날짜와 지금 시각. 자정에 어긋나지 않게 한 번에 읽는다.
+pub fn date_time() -> (Date, String) {
     let t = unsafe { GetLocalTime() };
-    crate::hooks::today().unwrap_or(Date(t.wYear, t.wMonth, t.wDay))
+    let date = crate::hooks::today().unwrap_or(Date(t.wYear, t.wMonth, t.wDay));
+    (date, format!("{:02}:{:02}", t.wHour, t.wMinute))
+}
+
+pub fn today() -> Date {
+    date_time().0
 }
 
 pub fn clock_hhmm() -> String {
-    let t = unsafe { GetLocalTime() };
-    format!("{:02}:{:02}", t.wHour, t.wMinute)
+    date_time().1
 }
 
 pub fn window_pid(hwnd: HWND) -> u32 {
