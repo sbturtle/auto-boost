@@ -26,10 +26,17 @@ pub struct Found {
     pub settings: bool,
     /// 앱 기록이 있으면 며칠 치인지. 쓰다 만 파일만 있으면 0이다.
     pub records: Option<usize>,
+    /// 우리 자리에 있지만 적힌 이름을 읽지 못한 파일. 남의 파일일 수도 있어서 지우지 않고 알려 주기만 한다.
+    pub unsure: Vec<PathBuf>,
 }
 
 impl Found {
     pub fn is_empty(&self) -> bool {
+        self.unsure.is_empty() && self.only_unsure()
+    }
+
+    /// 확실히 우리 것이라고 할 만한 것은 남지 않았는지
+    pub fn only_unsure(&self) -> bool {
         self.programs.is_empty() && !self.startup && !self.has_data()
     }
 
@@ -38,24 +45,26 @@ impl Found {
     }
 }
 
-/// `known` 은 앞서 찾은 자리다. 프로그램을 끝내고 등록을 지운 뒤에는 이것 말고 단서가 없을 수 있다.
+/// `known`은 앞서 찾은 자리다. 프로그램을 끝내고 등록을 지운 뒤에는 이것 말고 단서가 없을 수 있다.
 pub fn find(known: &[PathBuf]) -> Found {
     let running = windows().into_iter().map(|w| w.2);
     let beside = std::env::current_exe().ok().map(|me| me.with_file_name("AutoBoost.exe"));
     let startup = startup();
     let mut programs: Vec<PathBuf> = vec![];
-    let known = known.iter().cloned();
-    for exe in known.chain(running).chain(startup.clone()).chain(beside).chain(sys::tray_files()) {
+    for exe in known.iter().cloned().chain(running).chain(startup.clone()).chain(beside).chain(sys::tray_files()) {
         let twice = programs.iter().any(|k| k.as_os_str().eq_ignore_ascii_case(&exe));
         if !twice && !ours_at(&exe).is_empty() {
             programs.push(exe);
         }
     }
+    let mut unsure: Vec<PathBuf> = known.iter().chain(&programs).flat_map(|exe| unsure_at(exe)).collect();
+    unsure.sort();
+    unsure.dedup();
     let records = (!record::files().is_empty()).then(|| record::days().len());
-    Found { programs, startup: startup.is_some(), settings: !setting_files().is_empty(), records }
+    Found { programs, startup: startup.is_some(), settings: !setting_files().is_empty(), records, unsure }
 }
 
-/// `programs` 와 등록, 설정, 기록을 지운다. 떠 있는 프로그램을 끝내지 못하면 아무것도 지우지 않고 false.
+/// `programs`와 등록, 설정, 기록을 지운다. 떠 있는 프로그램을 끝내지 못하면 아무것도 지우지 않고 false.
 /// 지우지 못한 것이 있는지는 다시 찾아보면 안다.
 /// 떠 있던 프로그램은 끝나면서 설정을 저장하므로, 지울 파일은 모두 끝낸 뒤에 찾는다.
 pub fn remove(programs: &[PathBuf]) -> bool {
@@ -87,11 +96,27 @@ fn setting_files() -> Vec<PathBuf> {
 /// `exe` 자리에 있는 우리 파일. 업데이트가 끊겼으면 새 파일이나 이전 파일이 옆에 남아 있다.
 /// 이름이 비슷한 남의 파일일 수도 있어서 하나씩 따로 확인한다.
 fn ours_at(exe: &Path) -> Vec<PathBuf> {
-    update::files_of(exe.to_path_buf()).into_iter().filter(|f| is_ours(f)).collect()
+    update::files_of(exe.to_path_buf()).into_iter().filter(|f| is_ours(f) || is_blank(f)).collect()
+}
+
+/// `exe` 자리에 있지만 받다가 끊겼거나 다른 프로그램이 붙잡고 있어서 누구 것인지 읽지 못한 파일
+fn unsure_at(exe: &Path) -> Vec<PathBuf> {
+    let unread = |f: &PathBuf| hooks::mine(f) && f.exists() && !is_blank(f) && written(f).is_none();
+    update::files_of(exe.to_path_buf()).into_iter().filter(unread).collect()
+}
+
+/// 새 버전을 받기 전에 만들어 둔 빈 파일
+fn is_blank(f: &Path) -> bool {
+    let new = f.extension().is_some_and(|e| e == "new");
+    new && hooks::mine(f) && fs::metadata(f).is_ok_and(|m| m.is_file() && m.len() == 0)
+}
+
+fn written(f: &Path) -> Option<String> {
+    f.to_str().and_then(apps::written)
 }
 
 fn is_ours(exe: &Path) -> bool {
-    hooks::mine(exe) && exe.to_str().and_then(apps::written).is_some_and(|name| name == PRODUCT)
+    hooks::mine(exe) && written(exe).is_some_and(|name| name == PRODUCT)
 }
 
 /// 방금 끝난 프로그램의 파일은 백신이 잠깐 붙잡고 있을 수 있어서 몇 번 해 본다

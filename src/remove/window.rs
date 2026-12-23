@@ -6,6 +6,7 @@ use crate::hooks;
 use crate::tray::icon;
 use crate::ui::{self, duck, match_theme, monitor_at, Theme, WHITE};
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
@@ -33,6 +34,8 @@ enum Step {
     Done,
     /// 지우지 못하고 남은 것이 있다
     Left,
+    /// 누구 것인지 읽지 못해서 남겨 둔 파일만 있다
+    Unsure,
     /// 떠 있는 프로그램을 끝내지 못했다
     Running,
     /// 처음부터 지울 것이 없었다
@@ -52,6 +55,8 @@ struct App {
     /// 처음에 찾은 것과 지금 남은 것
     found: Found,
     left: Found,
+    /// 프로그램이 있던 자리. 파일이 하나씩 지워져도 잊지 않는다.
+    places: Vec<PathBuf>,
     done: Option<Receiver<(bool, Found)>>,
     gfx: Option<Gfx>,
     buffer: Option<Buffer>,
@@ -69,6 +74,12 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
+/// 폴더가 길어서 잘려도 파일 이름은 보이게 앞에 적는다
+fn place(f: &Path) -> String {
+    let name = f.file_name().unwrap_or_default().to_string_lossy();
+    format!("{name} · {}", f.parent().unwrap_or(f).display())
+}
+
 impl App {
     fn new(hwnd: HWND, dpi: u32) -> Self {
         let found = find(&[]);
@@ -77,6 +88,7 @@ impl App {
             dpi,
             step: if found.is_empty() { Step::Nothing } else { Step::Ask },
             left: found.clone(),
+            places: found.programs.clone(),
             found,
             done: None,
             gfx: None,
@@ -93,7 +105,7 @@ impl App {
     }
 
     fn asks(&self) -> bool {
-        matches!(self.step, Step::Ask | Step::Left | Step::Running)
+        matches!(self.step, Step::Ask | Step::Left | Step::Unsure | Step::Running)
     }
 
     fn enabled(&self, c: Ctl) -> bool {
@@ -121,10 +133,10 @@ impl App {
         (self.step, self.focus) = (Step::Busy, None);
         let (to, from) = channel();
         self.done = Some(from);
-        let (programs, hwnd) = (self.left.programs.clone(), self.hwnd.0 as isize);
+        let (places, hwnd) = (self.places.clone(), self.hwnd.0 as isize);
         std::thread::spawn(move || {
-            let closed = remove(&programs);
-            let _ = to.send((closed, find(&programs)));
+            let closed = remove(&places);
+            let _ = to.send((closed, find(&places)));
             let _ = unsafe { PostMessageW(HWND(hwnd as _), WM_APP_DONE, WPARAM(0), LPARAM(0)) };
         });
         self.redraw();
@@ -135,9 +147,12 @@ impl App {
         let Some((closed, left)) = self.done.take().and_then(|d| d.try_recv().ok()) else { return };
         self.step = match (closed, left.is_empty()) {
             (_, true) => Step::Done,
+            (true, _) if left.only_unsure() => Step::Unsure,
             (true, _) => Step::Left,
             (false, _) => Step::Running,
         };
+        let new = left.programs.iter().filter(|p| !self.places.contains(p)).cloned().collect::<Vec<_>>();
+        self.places.extend(new);
         self.left = left;
         self.redraw();
     }
@@ -156,6 +171,7 @@ impl App {
             Step::Busy => ("지우는 중이에요", "잠시만 기다려 주세요"),
             Step::Done => ("깔끔하게 지웠어요", "이 삭제 프로그램도 이제 지워도 돼요"),
             Step::Left => ("지우지 못한 것이 있어요", "잠시 뒤에 다시 눌러 주세요"),
+            Step::Unsure => ("확인하지 못한 파일이 남았어요", "자동 부스트의 파일이면 직접 지워 주세요"),
             Step::Running => ("자동 부스트를 끝내지 못했어요", "트레이 아이콘에서 직접 끝낸 뒤 다시 눌러 주세요"),
             Step::Nothing => ("지울 것이 없어요", "이 PC에서 자동 부스트를 찾지 못했어요"),
         }
@@ -178,7 +194,7 @@ impl App {
         };
         let startup = if f.startup { "등록되어 있어요" } else { "등록되어 있지 않아요" };
         [
-            ("프로그램", program, !f.programs.is_empty(), !l.programs.is_empty()),
+            ("프로그램", program, !f.programs.is_empty(), !l.programs.is_empty() || !l.unsure.is_empty()),
             ("Windows 켤 때 같이 시작", startup.into(), f.startup, l.startup),
             ("설정과 앱 기록", data, f.has_data(), l.has_data()),
         ]
@@ -191,7 +207,7 @@ impl App {
         g.fill(rect(mid - 46.0, 81.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
         duck(g, (mid, 78.0), 0.0, (-2.6, 2.6), !matches!(self.step, Step::Done | Step::Nothing));
         let (title, about) = self.words();
-        let bad = matches!(self.step, Step::Left | Step::Running);
+        let bad = matches!(self.step, Step::Left | Step::Unsure | Step::Running);
         g.text(title, rect(0.0, 114.0, W, 26.0), Font::Head, Align::Center, t.text);
         g.text(about, rect(0.0, 141.0, W, 22.0), Font::Small, Align::Center, if bad { t.bad } else { t.sub });
 
@@ -200,8 +216,9 @@ impl App {
             let y = PANEL.y + 6.0 + ROW * i as f32;
             let gone = had && !left;
             let note = match self.step {
+                Step::Unsure if had && left => place(&self.left.unsure[0]),
                 Step::Left if had && left => "지우지 못했어요".into(),
-                Step::Done | Step::Left if gone => "지웠어요".into(),
+                Step::Done | Step::Left | Step::Unsure if gone => "지웠어요".into(),
                 _ => note,
             };
             self.draw_mark(g, (PANEL.x + 26.0, y + ROW / 2.0), had, gone);
@@ -222,7 +239,7 @@ impl App {
             g.line((x - 3.8, y + 0.2), (x - 1.2, y + 2.9), 1.8, WHITE);
             g.line((x - 1.2, y + 2.9), (x + 4.0, y - 2.7), 1.8, WHITE);
         } else if had {
-            let c = if self.step == Step::Left { t.bad } else { t.off };
+            let c = if matches!(self.step, Step::Left | Step::Unsure) { t.bad } else { t.off };
             g.frame(rect(x - 9.0, y - 9.0, 18.0, 18.0), 9.0, 1.8, c);
         } else {
             g.dot((x, y), 2.5, t.off);
