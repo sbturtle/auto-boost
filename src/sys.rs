@@ -1,14 +1,16 @@
-//! 메모리·시각·레지스트리 같은 Windows 쪽 작은 도우미.
+//! 메모리·CPU·시각·레지스트리 같은 Windows 쪽 작은 도우미.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThread, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_MODE_BACKGROUND_BEGIN,
 };
 use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 #[derive(Clone, Copy, Default)]
@@ -30,6 +32,61 @@ pub fn memory() -> Memory {
     Memory { percent: used as f64 * 100.0 / m.ullTotalPhys as f64, used, total: m.ullTotalPhys }
 }
 
+/// CPU 사용률. 앞서 물어본 때부터 지금까지의 평균을 낸다.
+#[derive(Default)]
+pub struct Cpu {
+    at: u64,
+    idle: u64,
+    all: u64,
+    pub percent: Option<f64>,
+}
+
+impl Cpu {
+    pub fn measure(&mut self) {
+        let now = awake_ms();
+        let passed = now - self.at;
+        if passed < 800 {
+            return; // 너무 짧게 재면 값이 크게 튄다
+        }
+        let mut t = [FILETIME::default(); 3];
+        let [idle, kernel, user] = &mut t;
+        if unsafe { GetSystemTimes(Some(idle), Some(kernel), Some(user)) }.is_err() {
+            return;
+        }
+        let [idle, kernel, user] = t.map(|t| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64);
+        let all = kernel + user; // 쉬는 시간은 kernel 에 들어 있다
+        let (rest, whole) = (idle.saturating_sub(self.idle) as f64, all.saturating_sub(self.all) as f64);
+        // 창을 닫아 두었다가 열면 오래전 값과 비교하게 되므로 새로 재기 시작한다
+        let known = passed < 5_000 && whole > 0.0;
+        self.percent = known.then(|| (100.0 - rest * 100.0 / whole).clamp(0.0, 100.0));
+        if let Some(fake) = crate::hooks::cpu() {
+            self.percent = Some(fake);
+        }
+        (self.at, self.idle, self.all) = (now, idle, all);
+    }
+}
+
+/// 임시 파일이 차지하는 용량. 파일이 수십만 개일 수 있어서 다른 일을 방해하지 않게 뒤에서 천천히 센다.
+pub fn temp_size() -> u64 {
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    folder_size(&std::env::temp_dir())
+}
+
+fn folder_size(root: &Path) -> u64 {
+    let (mut size, mut left) = (0, vec![root.to_path_buf()]);
+    while let Some(folder) = left.pop() {
+        for f in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            // 다른 곳을 가리키는 바로 가기 폴더는 파일도 폴더도 아니어서 따라가지 않는다
+            match (f.file_type(), f.metadata()) {
+                (Ok(t), _) if t.is_dir() => left.push(f.path()),
+                (Ok(t), Ok(m)) if t.is_file() => size += m.len(),
+                _ => {}
+            }
+        }
+    }
+    size
+}
+
 /// PC 가 깨어 있던 시간(ms). 절전 시간은 들어가지 않는다.
 pub fn awake_ms() -> u64 {
     let mut t = 0u64;
@@ -37,9 +94,44 @@ pub fn awake_ms() -> u64 {
     t / 10_000
 }
 
-pub fn clock_hhmm() -> String {
+/// 키보드나 마우스에 손을 대지 않은 시간
+pub fn input_idle_ms() -> u32 {
+    let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        if !GetLastInputInfo(&mut i).as_bool() {
+            return u32::MAX;
+        }
+        GetTickCount().wrapping_sub(i.dwTime)
+    }
+}
+
+/// 년, 월, 일
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Date(pub u16, pub u16, pub u16);
+
+impl Date {
+    /// 1970년 1월 1일부터 센 날수
+    pub fn number(self) -> i64 {
+        let (y, m, d) = (self.0 as i64 - (self.1 <= 2) as i64, self.1 as i64, self.2 as i64);
+        // 3월부터 세면 윤일이 맨 끝에 온다
+        let days = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+        y * 365 + y / 4 - y / 100 + y / 400 + days - 719_468
+    }
+}
+
+/// 오늘 날짜와 지금 시각. 자정에 어긋나지 않게 한 번에 읽는다.
+pub fn date_time() -> (Date, String) {
     let t = unsafe { GetLocalTime() };
-    format!("{:02}:{:02}", t.wHour, t.wMinute)
+    let date = crate::hooks::today().unwrap_or(Date(t.wYear, t.wMonth, t.wDay));
+    (date, format!("{:02}:{:02}", t.wHour, t.wMinute))
+}
+
+pub fn today() -> Date {
+    date_time().0
+}
+
+pub fn clock_hhmm() -> String {
+    date_time().1
 }
 
 pub fn window_pid(hwnd: HWND) -> u32 {
@@ -126,5 +218,21 @@ pub fn set_autostart(on: bool) {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME);
         }
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, NAME);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 폴더_안까지_용량을_센다() {
+        let root = std::env::temp_dir().join(format!("autoboost-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("1"), [0; 1000]).unwrap();
+        std::fs::write(root.join("a/b/2"), [0; 234]).unwrap();
+        assert_eq!(folder_size(&root), 1234);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(folder_size(&root), 0);
     }
 }

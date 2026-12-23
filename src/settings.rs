@@ -14,6 +14,8 @@ pub struct Settings {
     pub update: bool,
     /// 작은 위젯을 띄울지
     pub widget: bool,
+    /// 앱을 얼마나 썼는지 모을지. 사용자가 직접 켰을 때만 모은다.
+    pub record: bool,
     /// 사용자가 위젯을 옮겨 둔 자리(화면 픽셀). 옮긴 적이 없으면 없다.
     pub widget_at: Option<(i32, i32)>,
 }
@@ -26,6 +28,7 @@ impl Default for Settings {
             method: Method::Quiet,
             update: true,
             widget: false,
+            record: false,
             widget_at: None,
         }
     }
@@ -52,9 +55,10 @@ impl Settings {
     fn format(&self) -> String {
         let r = &self.rules;
         let mut s = format!(
-            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\n",
+            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nrecord={}\n",
             self.on, r.threshold, r.every, r.slow_on, r.slow_after, r.slow_every, r.stop_on, r.stop_after,
             if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update, self.widget,
+            self.record,
         );
         if let Some((x, y)) = self.widget_at {
             s += &format!("widget_at={x},{y}\n");
@@ -87,6 +91,7 @@ impl Settings {
                 ("stop_on", Ok(b)) => s.rules.stop_on = b,
                 ("update", Ok(b)) => s.update = b,
                 ("widget", Ok(b)) => s.widget = b,
+                ("record", Ok(b)) => s.record = b,
                 _ => {}
             }
             if k == "method" {
@@ -122,6 +127,7 @@ mod tests {
             method: Method::PcManager,
             update: false,
             widget: true,
+            record: true,
             widget_at: Some((-2100, 40)), // 왼쪽 모니터는 좌표가 음수다
         };
         assert_eq!(Settings::parse(&s.format()), s);

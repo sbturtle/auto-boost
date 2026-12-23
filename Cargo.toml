@@ -1,6 +1,6 @@
 [package]
 name = "auto-boost"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "메모리 사용률이 기준을 넘으면 자동으로 부스트하는 트레이 프로그램"
 repository = "https://github.com/sbturtle/auto-boost"
@@ -19,6 +19,7 @@ test-hooks = []
 version = "0.58"
 features = [
   "Foundation_Numerics",
+  "Wdk_System_SystemInformation",
   "Win32_Foundation",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
@@ -29,11 +30,13 @@ features = [
   "Win32_Networking_WinHttp",
   "Win32_Security",
   "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_LibraryLoader",
   "Win32_System_Ole",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
   "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_Threading",

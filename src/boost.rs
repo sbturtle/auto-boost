@@ -17,12 +17,11 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
 };
-use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, SendInput, INPUT, INPUT_MOUSE, LASTINPUTINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -148,7 +147,7 @@ fn wait<T>(limit: Duration, every: Duration, mut f: impl FnMut() -> Option<T>) -
 unsafe fn press(gentle: bool) -> Result<(), &'static str> {
     if gentle {
         // 타이핑 중에 포커스가 넘어가면 글자가 빠지므로 손이 멈출 때를 기다린다. 1분이 넘으면 그냥 진행한다.
-        wait(Duration::from_secs(60), ms(200), || (input_idle_ms() > 1_500).then_some(()));
+        wait(Duration::from_secs(60), ms(200), || (sys::input_idle_ms() > 1_500).then_some(()));
     }
     let uia: IUIAutomation =
         CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|_| "부스트 버튼을 못 찾았어요")?;
@@ -232,16 +231,6 @@ fn is_image(h: HWND, names: &[&str]) -> bool {
     sys::image_path(sys::window_pid(h)).is_some_and(|p| names.iter().any(|n| p.ends_with(n)))
 }
 
-fn input_idle_ms() -> u32 {
-    let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    unsafe {
-        if !GetLastInputInfo(&mut i).as_bool() {
-            return u32::MAX;
-        }
-        GetTickCount().wrapping_sub(i.dwTime)
-    }
-}
-
 /// 살아 있는 동안 PC Manager 가 앞으로 나오면 쓰던 창으로 곧바로 되돌린다.
 struct FocusGuard {
     stop: Arc<AtomicBool>,
@@ -295,7 +284,7 @@ impl Drop for FocusGuard {
 /// 그 스레드가 멈춰 있어서 이쪽도 몇 초씩 같이 멈춘다.
 unsafe fn give_back(to: HWND) {
     // 자리를 비운 PC 에서는 보내지 않는다. 입력으로 계산돼 화면 잠금·절전이 미뤄질 수 있다.
-    if input_idle_ms() < 60_000 {
+    if sys::input_idle_ms() < 60_000 {
         SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
     }
     let _ = SetForegroundWindow(to);
