@@ -1,13 +1,15 @@
 name: 빌드와 릴리스
 
-# main 에 올리면 시험과 빌드만 하고, v1.2.3 같은 태그를 올리면 릴리스까지 만든다.
+# PR과 main에서는 시험과 빌드만 하고, v1.2.3 같은 태그를 올리면 릴리스까지 만든다.
 on:
   push:
     branches: [main]
     tags: ["v*"]
+  pull_request:
 
+# 시험과 빌드는 읽기만 한다. 쓰기 권한은 태그에서만 도는 release 작업에만 준다
 permissions:
-  contents: write
+  contents: read
 
 env:
   # GNU 도구로 빌드하면 Visual C++ 재배포 패키지가 없는 PC 에서도 실행된다
@@ -22,10 +24,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: 태그와 버전 맞춰 보기
         if: github.ref_type == 'tag'
         run: |
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::태그한 커밋이 main에 없습니다. PR을 합친 뒤 태그하세요"; exit 1; }
           version=${GITHUB_REF_NAME#v}
           grep -qx "version = \"$version\"" Cargo.toml || { echo "::error::Cargo.toml 의 version 이 $version 이 아닙니다"; exit 1; }
           awk -v v="$version" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
@@ -49,13 +55,38 @@ jobs:
           Stop-Process $p
 
       # 이미 설치된 프로그램은 최신 릴리스의 update.txt 를 보고 새 버전을 받아 간다
-      - name: 릴리스
+      - name: 릴리스 파일 모으기
         if: github.ref_type == 'tag'
+        run: |
+          mkdir dist
+          cp target/release/AutoBoost.exe "$RUNNER_TEMP/notes.md" dist/
+          printf 'version=%s\nsha256=%s\n' "${GITHUB_REF_NAME#v}" "$(sha256sum dist/AutoBoost.exe | cut -d' ' -f1)" > dist/update.txt
+          cat dist/update.txt
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 30 # 실패한 작업을 다시 돌릴 수 있는 기간
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+
+      - name: 릴리스
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          cd target/release
-          printf 'version=%s\nsha256=%s\n' "${GITHUB_REF_NAME#v}" "$(sha256sum AutoBoost.exe | cut -d' ' -f1)" > update.txt
-          cat update.txt
+          (sed -n 's/^sha256=//p' update.txt | tr -d '\n'; echo '  AutoBoost.exe') | sha256sum -c -
           gh release create "$GITHUB_REF_NAME" AutoBoost.exe update.txt --verify-tag \
-            --title "자동 부스트 ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"
+            --title "자동 부스트 ${GITHUB_REF_NAME#v}" --notes-file notes.md
