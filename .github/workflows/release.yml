@@ -49,17 +49,23 @@ jobs:
       - name: 켜지는지 확인
         shell: pwsh
         run: |
-          $p = Start-Process target/release/AutoBoost.exe -ArgumentList '--tray' -PassThru
+          # 지우는 프로그램은 단추를 눌러야 지우므로, 켜 두기만 하면 아무것도 건드리지 않는다
+          $started = @(
+            Start-Process target/release/AutoBoost.exe -ArgumentList '--tray' -PassThru
+            Start-Process target/release/AutoBoost-Uninstall.exe -PassThru
+          )
           Start-Sleep 5
-          if ($p.HasExited) { throw "켜자마자 꺼졌습니다(종료 코드 $($p.ExitCode))" }
-          Stop-Process $p
+          foreach ($p in $started) {
+            if ($p.HasExited) { throw "켜자마자 꺼졌습니다(종료 코드 $($p.ExitCode))" }
+            Stop-Process $p
+          }
 
       # 이미 설치된 프로그램은 최신 릴리스의 update.txt 를 보고 새 버전을 받아 간다
       - name: 릴리스 파일 모으기
         if: github.ref_type == 'tag'
         run: |
           mkdir dist
-          cp target/release/AutoBoost.exe "$RUNNER_TEMP/notes.md" dist/
+          cp target/release/AutoBoost.exe target/release/AutoBoost-Uninstall.exe "$RUNNER_TEMP/notes.md" dist/
           printf 'version=%s\nsha256=%s\n' "${GITHUB_REF_NAME#v}" "$(sha256sum dist/AutoBoost.exe | cut -d' ' -f1)" > dist/update.txt
           cat dist/update.txt
 
@@ -88,5 +94,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           (sed -n 's/^sha256=//p' update.txt | tr -d '\n'; echo '  AutoBoost.exe') | sha256sum -c -
-          gh release create "$GITHUB_REF_NAME" AutoBoost.exe update.txt --verify-tag \
+          gh release create "$GITHUB_REF_NAME" AutoBoost.exe AutoBoost-Uninstall.exe update.txt --verify-tag \
             --title "자동 부스트 ${GITHUB_REF_NAME#v}" --notes-file notes.md

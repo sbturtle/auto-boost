@@ -114,13 +114,16 @@ pub fn forget() {
 
 /// 새 실행 파일, 이전 실행 파일, 지금 실행 파일의 자리
 fn files() -> Option<[PathBuf; 3]> {
-    let exe = std::env::current_exe().ok()?;
+    Some(files_of(std::env::current_exe().ok()?))
+}
+
+pub fn files_of(exe: PathBuf) -> [PathBuf; 3] {
     let beside = |end: &str| {
         let mut p = exe.clone().into_os_string();
         p.push(end);
         PathBuf::from(p)
     };
-    Some([beside(".new"), beside(".old"), exe])
+    [beside(".new"), beside(".old"), exe]
 }
 
 /// 켜서 메시지를 기다리는 데까지 가고, 그 뒤로도 잠시 살아 있는지 본다
@@ -137,7 +140,7 @@ fn starts(c: &mut Command) -> bool {
 }
 
 /// 백신이 새 파일을 살펴보는 동안에는 이름을 못 바꿀 수 있어서, 잠깐씩 쉬며 다시 해 본다
-fn patiently(mut f: impl FnMut() -> io::Result<()>) -> bool {
+pub fn patiently(mut f: impl FnMut() -> io::Result<()>) -> bool {
     (0..20).any(|n| {
         thread::sleep(Duration::from_millis(if n == 0 { 0 } else { 100 }));
         f().is_ok()

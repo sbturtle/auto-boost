@@ -201,7 +201,7 @@ impl App {
             g.fill_path(&p, t.panel);
         }
         let inside = rect(SAYS.x + 14.0, SAYS.y + 5.0, SAYS.w - 28.0, 21.0);
-        g.name(title, inside, t.text);
+        g.name(title, inside, Font::Name, t.text);
         g.text(&about, rect(inside.x, SAYS.y + 24.0, inside.w, 19.0), Font::Small, Align::Left, t.sub);
 
         let most = top.first().map_or(1.0, |a| a.1);
@@ -211,7 +211,7 @@ impl App {
             let w = g.width(&value, Font::Label);
             let ink = if i == 0 { t.blue_text } else { t.sub };
             g.text(&(i + 1).to_string(), rect(L, y, 16.0, 22.0), Font::Label, Align::Left, ink);
-            g.name(name, rect(L + 20.0, y, R - L - 32.0 - w, 22.0), t.text);
+            g.name(name, rect(L + 20.0, y, R - L - 32.0 - w, 22.0), Font::Name, t.text);
             g.text(&value, rect(R - w, y, w + 2.0, 22.0), Font::Label, Align::Left, ink);
             let bar = rect(L + 20.0, y + 23.0, R - L - 20.0, 5.0);
             g.fill(bar, 2.5, t.well);

@@ -34,7 +34,7 @@ impl Default for Settings {
     }
 }
 
-fn path() -> Option<PathBuf> {
+pub fn path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AutoBoost").join("settings.ini"))
 }
 

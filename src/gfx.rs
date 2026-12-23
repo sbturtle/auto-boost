@@ -509,8 +509,8 @@ impl Gfx {
         }
     }
 
-    /// 앱 이름. 길면 끝을 … 로 줄인다.
-    pub fn name(&self, s: &str, r: Rect, c: Color) {
+    /// 앱 이름이나 경로처럼 어떤 글자가 올지 모르는 것. 길면 끝을 … 로 줄인다.
+    pub fn name(&self, s: &str, r: Rect, font: Font, c: Color) {
         let short = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
         let whole = DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX };
         let has = |c: char| unsafe { self.names.HasCharacter(c as u32) }.is_ok_and(|b| b.as_bool());
@@ -520,9 +520,9 @@ impl Gfx {
                 l.SetFontCollection(None, whole)?;
                 l.SetFontFamilyName(w!("Malgun Gothic"), whole)?;
             }
-            l.SetTrimming(&short, &self.write.CreateEllipsisTrimmingSign(&self.fonts[Font::Name as usize])?)
+            l.SetTrimming(&short, &self.write.CreateEllipsisTrimmingSign(&self.fonts[font as usize])?)
         };
-        if let Ok(l) = self.layout(s, Font::Name, r.w, r.h) {
+        if let Ok(l) = self.layout(s, font, r.w, r.h) {
             let _ = suit(&l);
             self.write_down(&l, r, Align::Left, c);
         }
@@ -567,6 +567,7 @@ mod tests {
             include_str!("ui/page.rs"),
             include_str!("ui/view.rs"),
             include_str!("ui/widget.rs"),
+            include_str!("remove/window.rs"),
             include_str!("boost.rs"),
             include_str!("apps.rs"),
         ];

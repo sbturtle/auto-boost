@@ -147,7 +147,7 @@ impl Day {
 /// 다 쓰기 전의 파일
 const HALF: &str = "new.tmp";
 
-fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AutoBoost").join("records"))
 }
 
@@ -178,7 +178,7 @@ pub fn tidy() {
 }
 
 /// 기록을 남김없이 지우고, 지우지 못한 파일을 돌려준다
-fn erase_all() -> Vec<PathBuf> {
+pub fn erase_all() -> Vec<PathBuf> {
     let Some(f) = folder() else { return vec![] };
     let names = days().into_iter().map(file).chain([HALF.to_string()]);
     // 하나를 못 지워도 나머지는 지운다

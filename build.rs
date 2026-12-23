@@ -35,14 +35,22 @@ struct Res {
 fn main() {
     println!("cargo:rerun-if-changed=assets");
     println!("cargo:rerun-if-changed=build.rs");
+    // 1번은 실행 파일 아이콘이자 켜졌을 때 트레이 아이콘, 2번은 꺼졌을 때 트레이 아이콘
+    pack("AutoBoost", "자동 부스트", &["assets/on.ico", "assets/off.ico"]);
+    pack("AutoBoost-Uninstall", "자동 부스트 지우기", &["assets/off.ico"]);
+}
+
+/// 실행 파일 하나에 넣을 것을 모은다
+fn pack(exe: &str, name: &str, icons: &[&str]) {
     let mut res = vec![];
-    add_icon(&mut res, 1, "assets/on.ico"); // 실행 파일 아이콘이자 켜졌을 때 트레이 아이콘
-    add_icon(&mut res, 2, "assets/off.ico");
-    res.push(Res { kind: RT_VERSION, id: 1, data: version_info() });
+    for (i, path) in icons.iter().enumerate() {
+        add_icon(&mut res, i as u16 + 1, path);
+    }
+    res.push(Res { kind: RT_VERSION, id: 1, data: version_info(exe, name) });
     res.push(Res { kind: RT_MANIFEST, id: 1, data: MANIFEST.into() });
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("resources.o");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(format!("{exe}.o"));
     fs::write(&out, coff(res)).unwrap();
-    println!("cargo:rustc-link-arg-bins={}", out.display());
+    println!("cargo:rustc-link-arg-bin={exe}={}", out.display());
 }
 
 fn w16(b: &mut Vec<u8>, v: u16) {
@@ -74,8 +82,8 @@ fn add_icon(res: &mut Vec<Res>, id: u16, path: &str) {
     res.push(Res { kind: RT_GROUP_ICON, id, data: group });
 }
 
-/// 탐색기 속성과 작업 관리자에 보이는 이름·버전
-fn version_info() -> Vec<u8> {
+/// 탐색기 속성과 작업 관리자에 보이는 이름·버전. 지우는 프로그램은 여기 적힌 이름으로 지울 파일을 알아본다.
+fn version_info(exe: &str, name: &str) -> Vec<u8> {
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     let n: Vec<u32> = version.split('.').map(|p| p.parse().unwrap()).collect();
     let mut fixed = vec![];
@@ -102,11 +110,11 @@ fn version_info() -> Vec<u8> {
         block(k, wide.len() as u16, 1, &bytes, &[])
     };
     let strings = [
-        text("FileDescription", "자동 부스트"),
-        text("ProductName", "자동 부스트"),
+        text("FileDescription", name),
+        text("ProductName", name),
         text("FileVersion", &version),
         text("ProductVersion", &version),
-        text("OriginalFilename", "AutoBoost.exe"),
+        text("OriginalFilename", &format!("{exe}.exe")),
     ];
     let table = block("041204B0", 0, 1, &[], &strings);
     let var = block("Translation", 4, 0, &[0x12, 0x04, 0xB0, 0x04], &[]);

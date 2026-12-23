@@ -1,7 +1,7 @@
 //! 메모리·CPU·시각·레지스트리 같은 Windows 쪽 작은 도우미.
 
 use std::path::{Path, PathBuf};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -142,6 +142,11 @@ pub fn window_pid(hwnd: HWND) -> u32 {
 
 /// 실행 파일 전체 경로(소문자)
 pub fn image_path(pid: u32) -> Option<String> {
+    Some(image_file(pid)?.to_lowercase())
+}
+
+/// 실행 파일 전체 경로
+pub fn image_file(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
@@ -149,7 +154,7 @@ pub fn image_path(pid: u32) -> Option<String> {
         let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(h);
         r.ok()?;
-        Some(String::from_utf16_lossy(&buf[..len as usize]).to_lowercase())
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 }
 
@@ -159,6 +164,12 @@ fn reg_u32(key: PCWSTR, name: PCWSTR) -> Option<u32> {
         RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut n))
     };
     r.is_ok().then_some(v)
+}
+
+fn reg_text(key: PCWSTR, name: PCWSTR) -> Option<String> {
+    let raw = reg_bytes(key, name, RRF_RT_REG_SZ)?;
+    let wide = raw.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|&c| c != 0);
+    Some(String::from_utf16_lossy(&wide.collect::<Vec<_>>()))
 }
 
 fn reg_bytes(key: PCWSTR, name: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
@@ -191,15 +202,15 @@ fn run_command() -> Option<String> {
     Some(format!("\"{}\" --tray", exe.display()))
 }
 
+/// 시작 프로그램으로 등록된 실행 파일
+pub fn startup_file() -> Option<PathBuf> {
+    Some(reg_text(RUN, NAME)?.strip_prefix('"')?.strip_suffix("\" --tray")?.into())
+}
+
 /// 이 실행 파일이 시작 프로그램으로 등록돼 있고, 작업 관리자에서 "사용 안 함"으로 바꾸지 않았는지
 pub fn autostart() -> bool {
-    let Some(raw) = reg_bytes(RUN, NAME, RRF_RT_REG_SZ) else {
-        return false;
-    };
-    let wide: Vec<u16> =
-        raw.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|&c| c != 0).collect();
     let blocked = reg_bytes(APPROVED, NAME, RRF_RT_REG_BINARY).is_some_and(|b| b.first().is_some_and(|f| f & 1 == 1));
-    !blocked && Some(String::from_utf16_lossy(&wide)) == run_command()
+    !blocked && reg_text(RUN, NAME).is_some_and(|c| Some(c) == run_command())
 }
 
 pub fn set_autostart(on: bool) {
@@ -219,6 +230,29 @@ pub fn set_autostart(on: bool) {
         }
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, NAME);
     }
+}
+
+/// 어느 실행 파일로 등록했든 지운다
+pub fn forget_startup() {
+    set_autostart(false);
+}
+
+/// 트레이에 아이콘을 띄운 적이 있는 실행 파일. Windows 11 이 아이콘 설정을 기억하려고 적어 둔다.
+pub fn tray_files() -> Vec<PathBuf> {
+    const SEEN: PCWSTR = w!(r"Control Panel\NotifyIconSettings");
+    let (mut root, mut all) = (HKEY::default(), vec![]);
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, SEEN, 0, KEY_READ, &mut root).is_err() {
+            return all;
+        }
+        let mut name = [0u16; 256];
+        while RegEnumKeyW(root, all.len() as u32, Some(&mut name)).is_ok() {
+            let key = HSTRING::from(format!(r"{}\{}", SEEN.display(), PCWSTR(name.as_ptr()).display()));
+            all.push(reg_text(PCWSTR(key.as_ptr()), w!("ExecutablePath")).unwrap_or_default().into());
+        }
+        let _ = RegCloseKey(root);
+    }
+    all
 }
 
 #[cfg(test)]

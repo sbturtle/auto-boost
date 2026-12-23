@@ -1,6 +1,6 @@
 [package]
 name = "auto-boost"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "메모리 사용률이 기준을 넘으면 자동으로 부스트하는 트레이 프로그램"
 repository = "https://github.com/sbturtle/auto-boost"
@@ -10,6 +10,10 @@ publish = false
 [[bin]]
 name = "AutoBoost"
 path = "src/main.rs"
+
+[[bin]]
+name = "AutoBoost-Uninstall"
+path = "src/bin/uninstall.rs"
 
 [features]
 # 자동 시험용: 1분을 1초로 줄이고 가짜 메모리 값을 쓴다(src/hooks.rs). 배포용 빌드에는 넣지 않는다.

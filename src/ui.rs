@@ -19,9 +19,9 @@ use page::Page;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
-use view::{pop_at, Theme, H, PERCENT, TANK_END, W};
+use view::{pop_at, H, PERCENT, TANK_END, W};
 use water::{near, Stir, Water};
-use widget::{beside, monitor_at, overlap, Widget};
+use widget::{beside, overlap, Widget};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -33,6 +33,9 @@ use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub use view::{Theme, WHITE};
+pub use widget::{duck, monitor_at};
 
 pub const CLASS: PCWSTR = w!("AutoBoostWindow");
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
@@ -944,7 +947,7 @@ fn fit(dpi: u32, height: i32) -> u32 {
 }
 
 /// 화면 전체와, 거기서 작업 표시줄을 뺀 곳
-fn screen(m: HMONITOR) -> (RECT, RECT) {
+pub fn screen(m: HMONITOR) -> (RECT, RECT) {
     if let Some(fake) = hooks::screen() {
         return (fake, fake);
     }
@@ -954,7 +957,7 @@ fn screen(m: HMONITOR) -> (RECT, RECT) {
 }
 
 /// 창 테두리도 밝은·어두운 테마에 맞춘다
-fn match_theme(hwnd: HWND) {
+pub fn match_theme(hwnd: HWND) {
     let dark = BOOL::from(sys::dark_mode());
     let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4) };
 }
@@ -1124,7 +1127,7 @@ fn menu(hwnd: HWND, from: HWND) {
     }
 }
 
-fn point(l: LPARAM) -> (i32, i32) {
+pub fn point(l: LPARAM) -> (i32, i32) {
     (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
 }
 
@@ -1135,7 +1138,7 @@ fn to_client(hwnd: HWND, (x, y): (i32, i32)) -> (i32, i32) {
 }
 
 /// 마우스가 창을 벗어나면 WM_MOUSELEAVE 를 받는다
-fn track_leave(hwnd: HWND) {
+pub fn track_leave(hwnd: HWND) {
     if hooks::many() {
         return; // 시험에서는 실제 마우스가 창 위에 없다
     }

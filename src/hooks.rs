@@ -65,6 +65,11 @@ mod on {
     pub fn many() -> bool {
         dir().is_some()
     }
+    /// 지우기 시험이 사용자가 쓰는 프로그램을 건드리지 않게, 시험 폴더 안의 것만 우리 것으로 본다
+    pub fn mine(path: &std::path::Path) -> bool {
+        let low = |p: &std::path::Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
+        dir().is_some_and(|d| low(path).starts_with(&(low(&d) + "\\")))
+    }
     /// 시험 창이 사용자의 화면에 나오지 않게, 화면 밖의 한 곳(왼쪽 위 오른쪽 아래)을 모니터로 여긴다
     pub fn screen() -> Option<RECT> {
         let text = fs::read_to_string(dir()?.join("screen")).ok()?;
@@ -145,6 +150,9 @@ mod on {
     }
     pub fn many() -> bool {
         false
+    }
+    pub fn mine(_: &std::path::Path) -> bool {
+        true
     }
     pub fn screen() -> Option<RECT> {
         None
