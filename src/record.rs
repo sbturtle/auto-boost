@@ -76,6 +76,13 @@ impl Day {
         all
     }
 
+    /// 메모리가 가장 많이 찬 때를 적는다
+    fn fill(&mut self, percent: f64, at: String) {
+        if self.peak.as_ref().is_none_or(|p| percent > p.0) {
+            self.peak = Some((percent, at));
+        }
+    }
+
     fn format(&self) -> String {
         let mut s = format!("samples={}\nroom={:.0}\nboosts={}\n", self.samples, self.room, self.boosts);
         if let Some((percent, at)) = &self.peak {
@@ -183,12 +190,14 @@ pub struct Recorder {
     book: Arc<Mutex<Book>>,
     /// 놓으면 스레드가 끝난다
     running: Option<Sender<()>>,
+    /// 「모두 지우기」로 지우지 못한 파일이 남아 있다
+    pub stuck: bool,
 }
 
 impl Recorder {
     pub fn new() -> Self {
         let book = Book { day: Day::load(sys::today()), turn: 0 };
-        Recorder { book: Arc::new(Mutex::new(book)), running: None }
+        Recorder { book: Arc::new(Mutex::new(book)), running: None, stuck: false }
     }
 
     fn book(&self) -> MutexGuard<'_, Book> {
@@ -214,14 +223,16 @@ impl Recorder {
                 if b.turn != turn {
                     return;
                 }
-                // 방금 잰 것은 재기 시작한 날의 몫이다
-                seen.write(&mut b.day);
+                // 그사이 쓴 양은 재기 시작한 날의 몫이다
+                let percent = seen.write(&mut b.day);
                 let today = sys::today();
                 if b.day.date != today {
                     b.day.save();
                     // 시간대를 바꾸면 이미 기록한 날로 돌아갈 수도 있다
                     b.day = Day::load(today);
-                } else if n % 30 == 0 {
+                }
+                b.day.fill(percent, sys::clock_hhmm());
+                if n % 30 == 0 {
                     b.day.save();
                 }
             }
@@ -259,18 +270,18 @@ impl Recorder {
         }
     }
 
-    /// 모아 둔 기록을 모두 지운다. 켜져 있으면 처음부터 다시 모은다. 지우지 못한 것이 있으면 false.
-    pub fn erase(&mut self) -> bool {
+    /// 모아 둔 기록을 모두 지운다. 켜져 있으면 처음부터 다시 모은다.
+    pub fn erase(&mut self) {
         let on = self.running.take().is_some();
         let mut b = self.book();
         b.turn += 1;
-        b.day = Day::on(sys::today());
         let done = erase_all();
+        b.day = Day::load(sys::today()); // 지우지 못했으면 아직 남아 있다
         drop(b);
+        self.stuck = !done;
         if on {
             self.start();
         }
-        done
     }
 }
 
@@ -323,7 +334,8 @@ impl Pen {
 }
 
 impl Seen {
-    fn write(self, d: &mut Day) {
+    /// 쓴 양을 더하고, 지금 메모리 사용률을 돌려준다
+    fn write(self, d: &mut Day) -> f64 {
         if let Some((name, seconds)) = self.front {
             d.apps.entry(name).or_default().front += seconds;
         }
@@ -333,9 +345,7 @@ impl Seen {
             let u = d.apps.entry(name).or_default();
             (u.cpu, u.memory) = (u.cpu + cpu, u.memory + memory);
         }
-        if d.peak.as_ref().is_none_or(|p| self.percent > p.0) {
-            d.peak = Some((self.percent, sys::clock_hhmm()));
-        }
+        self.percent
     }
 }
 
@@ -343,33 +353,37 @@ impl Seen {
 mod tests {
     use super::*;
 
-    fn seen(front: &str, apps: &[(&str, f64, f64)], percent: f64) -> Seen {
+    fn seen(front: &str, apps: &[(&str, f64, f64)]) -> Seen {
         Seen {
             front: Some((front.into(), 10.0)),
             apps: apps.iter().map(|a| (a.0.into(), (a.1, a.2))).collect(),
             room: 240.0, // 4코어 60초
-            percent,
+            percent: 0.0,
         }
     }
 
     #[test]
     fn 하루치를_더해_줄_세운다() {
         let mut d = Day::on(Date(2026, 1, 31));
-        seen("브라우저", &[("브라우저", 24.0, 1000.0), ("편집기", 60.0, 300.0)], 62.0).write(&mut d);
-        seen("브라우저", &[("브라우저", 0.0, 2000.0)], 91.0).write(&mut d);
-        seen("편집기", &[("브라우저", 0.0, 0.0), (WINDOWS, 90.0, 9000.0)], 70.0).write(&mut d);
+        seen("브라우저", &[("브라우저", 24.0, 1000.0), ("편집기", 60.0, 300.0)]).write(&mut d);
+        seen("브라우저", &[("브라우저", 0.0, 2000.0)]).write(&mut d);
+        seen("편집기", &[("브라우저", 0.0, 0.0), (WINDOWS, 90.0, 9000.0)]).write(&mut d);
         assert_eq!(d.top(By::Time, 5), [("브라우저", 20.0), ("편집기", 10.0)]);
         // 꺼져 있던 동안은 0 으로 쳐서 하루 평균을 낸다
         assert_eq!(d.top(By::Memory, 1), [("브라우저", 1000.0)]);
         let cpu = d.top(By::Cpu, 5);
         assert_eq!((cpu[0].0, (cpu[0].1 * 10.0).round()), ("편집기", 83.0)); // 60초 / 720초
-        assert_eq!(d.peak.unwrap().0, 91.0);
+        for (percent, at) in [(62.0, "09:00"), (91.0, "14:20"), (91.0, "15:00"), (70.0, "16:00")] {
+            d.fill(percent, at.into());
+        }
+        assert_eq!(d.peak, Some((91.0, "14:20".into())));
     }
 
     #[test]
     fn 저장한_그대로_읽는다() {
         let mut d = Day::on(Date(2026, 1, 31));
-        seen("쉼표, 등호= 든 앱", &[("나", 1.5, 20.0)], 50.0).write(&mut d);
+        seen("쉼표, 등호= 든 앱", &[("나", 1.5, 20.0)]).write(&mut d);
+        d.fill(50.0, "09:00".into());
         d.boosts = 3;
         assert_eq!(Day::parse(d.date, &d.format()), d);
         assert_eq!(Day::parse(d.date, &Day::on(d.date).format()), Day::on(d.date));
