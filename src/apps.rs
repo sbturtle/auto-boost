@@ -12,6 +12,7 @@ use windows::Wdk::System::SystemInformation::{
 };
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, UNICODE_STRING};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 주인을 알 수 없는 개발용 부품을 모아 부르는 이름
@@ -20,46 +21,9 @@ const TOOLS: &str = "개발 도구";
 pub const WINDOWS: &str = "Windows";
 
 /// 스스로는 앱이 아니라 다른 앱이나 사람이 시킨 일을 하는 프로그램
-const HELPERS: [&str; 38] = [
-    "node",
-    "java",
-    "javaw",
-    "python",
-    "pythonw",
-    "python3",
-    "py",
-    "ruby",
-    "php",
-    "perl",
-    "deno",
-    "bun",
-    "dotnet",
-    "go",
-    "cargo",
-    "rustc",
-    "javac",
-    "msbuild",
-    "cmd",
-    "conhost",
-    "openconsole",
-    "powershell",
-    "pwsh",
-    "sh",
-    "bash",
-    "git",
-    "ssh",
-    "wscript",
-    "cscript",
-    "timeout",
-    "curl",
-    "tar",
-    "adb",
-    "postgres",
-    "mysqld",
-    "redis-server",
-    "nginx",
-    "wsl",
-];
+const HELPERS: &str = "node java javaw python pythonw python3 py ruby php perl deno bun dotnet go cargo rustc javac \
+    msbuild make gcc ld esbuild cmd conhost openconsole powershell pwsh sh bash git ssh grep rg find wscript cscript \
+    timeout curl tar adb postgres mysqld redis-server nginx wsl";
 
 /// 여기서 켜진 것은 사용자가 직접 켰거나 Windows 가 켠 것이다. 이 위로는 올라가지 않는다.
 const ROOTS: [&str; 12] = [
@@ -114,7 +78,8 @@ pub struct Process {
     file: String,
 }
 
-/// 실행 중인 프로그램 전체. 하나씩 열어 보지 않고 한 번에 받아서 수백 개라도 금방 끝난다.
+/// 이 계정으로 로그인한 화면에서 돌고 있는 프로그램들. 같은 PC 를 쓰는 다른 사람의 앱과 서비스는 뺀다.
+/// 하나씩 열어 보지 않고 한 번에 받아서 수백 개라도 금방 끝난다.
 pub fn processes() -> Vec<Process> {
     #[repr(C)]
     struct Entry {
@@ -133,6 +98,12 @@ pub fn processes() -> Vec<Process> {
         priority: i32,
         pid: usize,
         parent: usize,
+        handles: u32,
+        session: u32,
+    }
+    let mut mine = 0;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut mine) }.is_err() {
+        return vec![];
     }
     let mut buf = vec![0u64; 1 << 16];
     loop {
@@ -151,7 +122,7 @@ pub fn processes() -> Vec<Process> {
     let mut at = buf.as_ptr() as *const u8;
     loop {
         let e = unsafe { &*(at as *const Entry) };
-        if e.pid != 0 {
+        if e.pid != 0 && e.session == mine {
             let name = match e.name.is_null() {
                 true => String::new(),
                 false => {
@@ -197,7 +168,7 @@ enum Owner<'a> {
 /// `p` 에서 켠 쪽으로 거슬러 올라가며 주인을 찾는다. 창을 띄운 가장 가까운 앱이 주인이고,
 /// 창이 없으면(트레이에만 있는 앱) 맨 처음 켜진 앱이 주인이다.
 fn owner<'a>(p: &'a Process, by: &HashMap<u32, &'a Process>, windowed: &HashSet<u32>) -> Owner<'a> {
-    let helper = |p: &Process| HELPERS.contains(&p.file.as_str());
+    let helper = |p: &Process| HELPERS.split_whitespace().any(|h| h == p.file);
     let (mut now, mut first) = (p, None);
     for _ in 0..64 {
         if !helper(now) {
@@ -363,7 +334,7 @@ mod tests {
             p(1, 0, 0, "explorer"),
             p(10, 1, 1, "editor"),
             p(11, 10, 2, "cmd"),
-            p(12, 11, 3, "node"),
+            p(12, 11, 3, "grep"),
             p(20, 1, 1, "store"),
             p(21, 20, 5, "game"),
             p(22, 21, 6, "crashhandler"),
@@ -397,6 +368,8 @@ mod tests {
         assert!(me.memory > 100_000 && me.memory < 1 << 32, "{}", me.memory);
         assert!(me.born > 0 && me.cpu >= 0.0 && !me.file.is_empty());
         assert_eq!(Names::default().sort(&all).len(), all.len());
+        // 서비스와 다른 사람의 화면에서 도는 것은 세지 않는다
+        assert!(!all.iter().any(|p| ["services", "lsass", "wininit"].contains(&p.file.as_str())));
     }
 
     #[test]

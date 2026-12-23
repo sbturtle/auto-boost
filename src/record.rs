@@ -14,7 +14,7 @@ use std::time::Duration;
 
 /// 이만큼 지난 기록은 지운다
 const KEEP_DAYS: i64 = 30;
-/// 쓰고 있는 앱을 보는 간격. 메모리와 CPU 는 1분에 한 번만 잰다.
+/// 재는 간격
 const STEP: u64 = MINUTE / 6;
 /// 이만큼 손을 대지 않으면 자리를 비운 것으로 본다
 const AWAY: u64 = 5 * 60_000;
@@ -119,14 +119,18 @@ impl Day {
 
     fn save(&self) {
         let Some(f) = folder().filter(|_| !self.is_empty()) else { return };
-        let (to, tmp) = (f.join(file(self.date)), f.join("new.tmp"));
+        let (to, tmp) = (f.join(file(self.date)), f.join(HALF));
         let _ = fs::create_dir_all(&f);
         // 쓰다가 끊겨도 모아 둔 기록이 깨지지 않게 다른 이름으로 쓴 뒤 바꾼다
         if fs::write(&tmp, self.format()).and_then(|_| fs::rename(&tmp, &to)).is_err() {
             hooks::log("record not saved");
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
+
+/// 다 쓰기 전의 파일
+const HALF: &str = "new.tmp";
 
 fn folder() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AutoBoost").join("records"))
@@ -150,11 +154,20 @@ pub fn days() -> Vec<Date> {
     all
 }
 
-fn forget(old: impl Fn(Date) -> bool) {
-    let Some(f) = folder() else { return };
-    for d in days().into_iter().filter(|d| old(*d)) {
+/// 오래된 기록을 지운다. 기록을 꺼 두었을 때도 지워야 하므로 모으는 일과 따로 부른다.
+pub fn tidy() {
+    let (Some(f), today) = (folder(), sys::today().number()) else { return };
+    for d in days().into_iter().filter(|d| today - d.number() > KEEP_DAYS) {
         let _ = fs::remove_file(f.join(file(d)));
     }
+}
+
+/// 기록을 남김없이 지운다. 지우지 못한 것이 있으면 false.
+fn erase_all() -> bool {
+    let Some(f) = folder() else { return true };
+    let names = days().into_iter().map(file).chain([HALF.to_string()]);
+    // 하나를 못 지워도 나머지는 지운다
+    names.map(|n| f.join(n)).filter(|p| p.exists() && fs::remove_file(p).is_err()).count() == 0
 }
 
 // ---------------------------------------------------------------- 모으기
@@ -191,25 +204,24 @@ impl Recorder {
         let (book, turn) = (self.book.clone(), b.turn);
         drop(b);
         std::thread::spawn(move || {
-            forget(|d| sys::today().number() - d.number() > KEEP_DAYS);
             let mut pen = Pen::new();
             for n in 0u64.. {
                 if from.recv_timeout(Duration::from_millis(STEP)) != Err(RecvTimeoutError::Timeout) {
                     return;
                 }
-                let seen = pen.look(n % 6 == 0);
+                let seen = pen.look();
                 let mut b = book.lock().unwrap_or_else(|e| e.into_inner());
                 if b.turn != turn {
                     return;
                 }
+                // 방금 잰 것은 재기 시작한 날의 몫이다
+                seen.write(&mut b.day);
                 let today = sys::today();
                 if b.day.date != today {
                     b.day.save();
-                    b.day = Day::on(today);
-                    forget(|d| today.number() - d.number() > KEEP_DAYS);
-                }
-                seen.write(&mut b.day);
-                if n % 30 == 0 {
+                    // 시간대를 바꾸면 이미 기록한 날로 돌아갈 수도 있다
+                    b.day = Day::load(today);
+                } else if n % 30 == 0 {
                     b.day.save();
                 }
             }
@@ -237,7 +249,7 @@ impl Recorder {
         if b.day.date == today {
             b.day.clone()
         } else {
-            Day::on(today)
+            Day::load(today)
         }
     }
 
@@ -247,17 +259,18 @@ impl Recorder {
         }
     }
 
-    /// 모아 둔 기록을 모두 지운다. 켜져 있으면 처음부터 다시 모은다.
-    pub fn erase(&mut self) {
+    /// 모아 둔 기록을 모두 지운다. 켜져 있으면 처음부터 다시 모은다. 지우지 못한 것이 있으면 false.
+    pub fn erase(&mut self) -> bool {
         let on = self.running.take().is_some();
         let mut b = self.book();
         b.turn += 1;
         b.day = Day::on(sys::today());
-        forget(|_| true);
+        let done = erase_all();
         drop(b);
         if on {
             self.start();
         }
+        done
     }
 }
 
@@ -266,8 +279,7 @@ struct Pen {
     names: Names,
     /// 앞서 쟀을 때 프로그램마다 CPU 를 쓴 시간
     cpu: HashMap<(u32, i64), f64>,
-    cpu_at: u64,
-    front_at: u64,
+    at: u64,
     cores: f64,
 }
 
@@ -286,28 +298,25 @@ impl Pen {
         let now = sys::awake_ms();
         let cpu = processes().iter().map(|p| ((p.pid, p.born), p.cpu)).collect();
         let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-        Pen { names: Names::default(), cpu, cpu_at: now, front_at: now, cores }
+        Pen { names: Names::default(), cpu, at: now, cores }
     }
 
-    fn look(&mut self, all: bool) -> Seen {
-        let mut seen = Seen::default();
+    fn look(&mut self) -> Seen {
+        let mut seen = Seen { percent: sys::memory().percent, ..Default::default() };
         let now = sys::awake_ms();
-        // PC 가 멈칫했더라도 두 번 치보다 길게 세지 않는다
-        let passed = (now - std::mem::replace(&mut self.front_at, now)).min(STEP * 2);
-        if hooks::many() || (sys::input_idle_ms() as u64) < AWAY {
-            seen.front = self.names.front().map(|n| (n, passed as f64 * 60.0 / MINUTE as f64));
+        let passed = now - std::mem::replace(&mut self.at, now);
+        let list = processes();
+        for (p, name) in list.iter().zip(self.names.sort(&list)) {
+            let a = seen.apps.entry(name).or_default();
+            a.0 += (p.cpu - self.cpu.get(&(p.pid, p.born)).unwrap_or(&0.0)).max(0.0);
+            a.1 += p.memory as f64 / (1 << 20) as f64;
         }
-        if all {
-            let list = processes();
-            let names = self.names.sort(&list);
-            for (p, name) in list.iter().zip(names) {
-                let a = seen.apps.entry(name).or_default();
-                a.0 += (p.cpu - self.cpu.get(&(p.pid, p.born)).unwrap_or(&0.0)).max(0.0);
-                a.1 += p.memory as f64 / (1 << 20) as f64;
-            }
-            self.cpu = list.iter().map(|p| ((p.pid, p.born), p.cpu)).collect();
-            seen.room = (now - std::mem::replace(&mut self.cpu_at, now)) as f64 / 1e3 * self.cores;
-            seen.percent = sys::memory().percent;
+        self.cpu = list.iter().map(|p| ((p.pid, p.born), p.cpu)).collect();
+        seen.room = passed as f64 / 1e3 * self.cores;
+        if hooks::many() || (sys::input_idle_ms() as u64) < AWAY {
+            // PC 가 멈칫했더라도 두 번 치보다 길게 세지 않는다
+            let seconds = passed.min(STEP * 2) as f64 * 60.0 / MINUTE as f64;
+            seen.front = self.names.front().map(|n| (n, seconds));
         }
         seen
     }
@@ -318,16 +327,14 @@ impl Seen {
         if let Some((name, seconds)) = self.front {
             d.apps.entry(name).or_default().front += seconds;
         }
-        if self.room > 0.0 {
-            d.samples += 1;
-            d.room += self.room;
-            for (name, (cpu, memory)) in self.apps {
-                let u = d.apps.entry(name).or_default();
-                (u.cpu, u.memory) = (u.cpu + cpu, u.memory + memory);
-            }
-            if d.peak.as_ref().is_none_or(|p| self.percent > p.0) {
-                d.peak = Some((self.percent, sys::clock_hhmm()));
-            }
+        d.samples += 1;
+        d.room += self.room;
+        for (name, (cpu, memory)) in self.apps {
+            let u = d.apps.entry(name).or_default();
+            (u.cpu, u.memory) = (u.cpu + cpu, u.memory + memory);
+        }
+        if d.peak.as_ref().is_none_or(|p| self.percent > p.0) {
+            d.peak = Some((self.percent, sys::clock_hhmm()));
         }
     }
 }

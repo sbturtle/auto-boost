@@ -9,7 +9,7 @@ mod widget;
 use crate::boost::{self, Method, Outcome};
 use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
-use crate::record::{By, Recorder};
+use crate::record::{self, By, Recorder};
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
 use crate::settings::Settings;
 use crate::sys::{self, Cpu, Memory};
@@ -48,6 +48,7 @@ const REPEAT: usize = 4; // −/+ 를 누르고 있을 때
 const SAVE: usize = 5; // 설정 저장(연속 변경은 한 번으로 모은다)
 const TRAY: usize = 6; // 트레이 등록 재시도
 const UPDATE: usize = 7; // 새 버전 확인
+const TIDY: usize = 8; // 오래된 앱 기록 지우기
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ctl {
@@ -247,6 +248,8 @@ impl App {
         if a.s.on && a.stopped_at.is_none() {
             a.watch = Some(Watch::start(sys::awake_ms()));
         }
+        record::tidy();
+        a.timer(TIDY, 60 * MINUTE as u32);
         if a.s.record {
             a.recorder.start();
         }
@@ -1193,6 +1196,7 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             TRAY => a.refresh_tray(),
             UPDATE => a.look_for_update(),
+            TIDY => record::tidy(),
             _ => {}
         })
         .is_some(),
@@ -1234,7 +1238,12 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         })
         .is_some(),
         WM_KEYDOWN => {
-            if app(|a| a.key(VIRTUAL_KEY(w.0 as u16))) == Some(true) {
+            // 누르고 있는 Enter·Space 는 한 번으로 친다. 「모두 지우기」를 두 번 누른 것이 되면 안 된다.
+            let (vk, held) = (VIRTUAL_KEY(w.0 as u16), l.0 & 1 << 30 != 0);
+            if held && matches!(vk, VK_RETURN | VK_SPACE) {
+                return LRESULT(0);
+            }
+            if app(|a| a.key(vk)) == Some(true) {
                 hide(hwnd);
             }
             true
