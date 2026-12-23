@@ -217,8 +217,8 @@ struct App {
     page: Page,
     /// 사용자가 고른 그림
     own: Option<Picture>,
-    /// 고른 그림을 가져오는 중이면, 그림을 고를 때의 캐릭터
-    taking: Option<Pet>,
+    /// 고른 그림을 가져오는 중인지. 다 가져오면 바로 띄울지도 함께 둔다.
+    taking: Option<bool>,
     /// 고른 그림을 쓰지 못한 까닭
     trouble: Option<&'static str>,
     /// 색 고르는 창에 있는 내 색 열여섯 칸
@@ -775,7 +775,9 @@ impl App {
     /// 새 화면에 없는 것에 초점이 있었으면 그 화면을 여닫는 단추나 고른 캐릭터로 옮긴다
     fn show_sheet(&mut self, sheet: Sheet) {
         let was = std::mem::replace(&mut self.sheet, sheet);
-        self.trouble = None;
+        if was == Sheet::Looks {
+            self.trouble = None; // 다른 화면에 있을 때 실패했으면 다음에 들어왔을 때 알린다
+        }
         if self.focus.is_some_and(|c| !self.enabled(c)) {
             self.focus = Some(match (was, sheet) {
                 (_, Sheet::Looks) => Ctl::Pet(self.s.pet),

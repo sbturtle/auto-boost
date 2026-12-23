@@ -76,10 +76,13 @@ impl App {
     pub fn looks_activate(&mut self, c: Ctl) {
         self.trouble = None;
         match c {
-            Ctl::Pet(Pet::Own) if self.taking.is_some() => return, // 아직 가져오는 중
+            Ctl::Pet(Pet::Own) if self.taking.is_some() => return self.taking = Some(true), // 아직 가져오는 중
             // 그림이 아직 없거나, 이미 고른 「내 그림」을 다시 누르면 파일을 고른다
             Ctl::Pet(Pet::Own) if self.own.is_none() || self.s.pet == Pet::Own => return self.ask(Ask::Picture),
-            Ctl::Pet(p) => self.s.pet = p,
+            Ctl::Pet(p) => {
+                self.s.pet = p;
+                self.taking = self.taking.map(|_| false);
+            }
             Ctl::Tint(i) => match TINTS.get(i) {
                 Some(tint) => self.s.tint = *tint,
                 None => return self.ask(Ask::Tint),
@@ -97,12 +100,16 @@ impl App {
 
     /// 고른 그림을 가져온 뒤. 그사이 다른 캐릭터를 골랐으면 그대로 둔다.
     pub fn took(&mut self, picture: Taken) {
-        let before = self.taking.take();
+        let wear = self.taking.take() == Some(true);
         match picture {
             Taken::Saved(file) => {
                 self.own = Picture::parse(&file);
-                if before == Some(self.s.pet) {
+                if wear {
                     self.s.pet = Pet::Own;
+                    // 색을 고르는 줄이 없어진다
+                    if self.sheet == Sheet::Looks && self.focus.is_some_and(|c| !self.enabled(c)) {
+                        self.focus = Some(Ctl::Pet(Pet::Own));
+                    }
                 }
                 self.dress();
             }
@@ -239,7 +246,7 @@ pub fn choose(hwnd: HWND, what: usize) {
     if what == Ask::Picture as usize {
         if let Some(path) = picture::choose(hwnd) {
             app(|a| {
-                a.taking = Some(a.s.pet);
+                a.taking = Some(true);
                 a.behind(move || News::Picture(picture::take(&path)));
                 a.redraw();
             });
@@ -270,7 +277,7 @@ pub fn palette() -> [COLORREF; 16] {
     std::array::from_fn(|i| COLORREF(swap(TINTS.get(i).copied().flatten().unwrap_or(0xFFFFFF))))
 }
 
-/// 창에서 더한 내 색은 `palette` 에 남는다
+/// 창에서 더한 내 색은 `palette`에 남는다
 fn choose_tint(hwnd: HWND, now: u32, palette: &mut [COLORREF; 16]) -> Option<u32> {
     let mut ask = CHOOSECOLORW {
         lStructSize: size_of::<CHOOSECOLORW>() as u32,
