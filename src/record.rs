@@ -124,6 +124,14 @@ impl Day {
         text.map_or(Day::on(date), |t| Day::parse(date, &t))
     }
 
+    /// 날이 바뀌었으면 저장하고 그날 기록으로 넘어간다. 시간대를 바꾸면 이미 기록한 날로 돌아갈 수도 있다.
+    fn turn(&mut self, date: Date) {
+        if self.date != date {
+            self.save();
+            *self = Day::load(date);
+        }
+    }
+
     fn save(&self) {
         let Some(f) = folder().filter(|_| !self.is_empty()) else { return };
         let (to, tmp) = (f.join(file(self.date)), f.join(HALF));
@@ -225,13 +233,10 @@ impl Recorder {
                 }
                 // 그사이 쓴 양은 재기 시작한 날의 몫이다
                 let (percent, (date, time)) = seen.write(&mut b.day);
-                // 메모리는 잰 날의 몫이다. 재는 사이에 자정이 지났으면 다음 차례에 날을 넘긴다.
-                if b.day.date != date {
-                    b.day.save();
-                    // 시간대를 바꾸면 이미 기록한 날로 돌아갈 수도 있다
-                    b.day = Day::load(date);
-                }
+                // 메모리는 잰 날의 몫이다. 재는 사이에 자정이 지났을 수도 있다.
+                b.day.turn(date);
                 b.day.fill(percent, time);
+                b.day.turn(sys::today());
                 if n % 30 == 0 {
                     b.day.save();
                 }

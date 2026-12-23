@@ -224,11 +224,10 @@ impl App {
         }
 
         let d = &self.page.day;
-        if let Some((percent, at)) = &d.peak {
-            let boosts = if d.boosts > 0 { format!(" · 부스트 {}번", d.boosts) } else { String::new() };
-            let s = format!("메모리는 {at}에 {percent:.0}%로 가장 많이 찼어요{boosts}");
-            g.text(&s, rect(0.0, 600.0, W, 20.0), Font::Small, Align::Center, t.sub);
-        }
+        let peak = d.peak.as_ref().map(|(percent, at)| format!("메모리는 {at}에 {percent:.0}%로 가장 많이 찼어요"));
+        let boosts = (d.boosts > 0).then(|| format!("부스트 {}번", d.boosts));
+        let s = peak.into_iter().chain(boosts).collect::<Vec<_>>().join(" · ");
+        g.text(&s, rect(0.0, 600.0, W, 20.0), Font::Small, Align::Center, t.sub);
     }
 
     fn draw_keep(&self, g: &Gfx) {
