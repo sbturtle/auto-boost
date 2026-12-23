@@ -71,6 +71,9 @@ struct Face {
     threshold: u32,
     /// 기준을 넘었는지. 숫자는 그대로여도 물 색이 바뀐다.
     over: bool,
+    /// 켜져 있는지와 부스트하는 중인지. 단추에 마우스를 올려 두면 글자가 그대로여도 바뀐다.
+    on: bool,
+    busy: bool,
     hover: Option<Part>,
     down: bool,
 }
@@ -393,6 +396,8 @@ impl App {
             line: self.widget_line(),
             threshold: self.s.rules.threshold,
             over: top < line,
+            on: self.watch.is_some(),
+            busy: self.boosting,
             hover: self.widget.hover,
             down: self.widget.down(),
         };
