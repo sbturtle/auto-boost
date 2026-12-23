@@ -67,8 +67,9 @@ struct Press {
     from: (i32, i32),
     /// 카드 안에서 잡은 곳(배율 100% 기준)
     grip: (f32, f32),
-    /// 누를 때 카드가 있던 자리
+    /// 누를 때 카드가 있던 자리와 크기(%)
     card: RECT,
+    size: u32,
     moved: bool,
 }
 
@@ -218,14 +219,28 @@ fn dpi_at(m: HMONITOR) -> u32 {
     hooks::dpi().unwrap_or(x)
 }
 
-/// 카드의 너비가 `width` 일 때의 크기(%). 원래 크기 근처에서는 딱 맞춰 준다.
-fn percent_of(width: i32, dpi: u32) -> u32 {
-    let size = width as f32 * 100.0 * 96.0 / (CARD.w * dpi as f32);
+/// 화면 가장자리에서 띄우는 간격
+fn gap_at(m: HMONITOR) -> i32 {
+    (GAP * dpi_at(m) as f32 / 96.0).round() as i32
+}
+
+/// 카드가 간격을 두고 다 들어오는 가장 큰 배율
+fn most_dpi(area: &RECT, gap: i32) -> u32 {
+    let room = |lo: i32, hi: i32, v: f32| (hi - lo - 2 * gap) as f32 * 96.0 / v;
+    room(area.left, area.right, CARD.w).min(room(area.top, area.bottom, CARD.h)).max(1.0) as u32
+}
+
+/// `size`%였던 카드를 `by`픽셀 넓혔을 때의 크기(%). 원래 크기 근처에서는 딱 맞춰 준다.
+fn percent_of(size: u32, by: i32, dpi: u32) -> u32 {
+    if by == 0 {
+        return size;
+    }
+    let size = size as f32 + by as f32 * 100.0 * 96.0 / (CARD.w * dpi as f32);
     let size = if (size - 100.0).abs() < 3.0 { 100.0 } else { size.round() };
     (size as u32).clamp(*WIDGET_SIZE.start(), *WIDGET_SIZE.end())
 }
 
-/// 크기를 `size` 로 바꾼 카드의 왼쪽 위. 화면 가운데 쪽으로 커지게 위나 아래 한쪽을 그대로 두고, 가로는 `right` 면 오른쪽 끝을 지킨다.
+/// 크기를 `size`로 바꾼 카드의 왼쪽 위. 화면 가운데 쪽으로 커지게 위나 아래 한쪽을 그대로 두고, 가로는 `right`면 오른쪽 끝을 지킨다.
 fn resized(card: &RECT, (w, h): (i32, i32), area: &RECT, right: bool) -> (i32, i32) {
     let low = card.top + card.bottom > area.top + area.bottom;
     (if right { card.right - w } else { card.left }, if low { card.bottom - h } else { card.top })
@@ -329,9 +344,14 @@ impl App {
         }
     }
 
-    /// 화면 배율에 사용자가 고른 크기를 곱한 것. 위젯은 모두 이 배율로 그린다.
+    /// 화면 배율에 사용자가 고른 크기를 곱한 것. 위젯은 모두 이 배율로 그린다. 작은 화면에서는 다 보일 만큼만 키운다.
     fn widget_dpi(&self, m: HMONITOR) -> u32 {
-        (dpi_at(m) * self.s.widget_size + 50) / 100
+        ((dpi_at(m) * self.s.widget_size + 50) / 100).min(most_dpi(&screen(m).1, gap_at(m)))
+    }
+
+    /// 위젯이 사용자가 둔 자리에 있는지. 그 화면이 없어졌으면 다른 곳에 나와 있다.
+    fn at_home(&self, card: &RECT) -> bool {
+        self.s.widget_at.is_none_or(|at| at == (card.left, card.top))
     }
 
     /// `card` 자리에 있던 위젯의 크기를 바꾼다
@@ -345,14 +365,16 @@ impl App {
 
     /// 메뉴에서 크기를 골랐을 때
     pub fn choose_size(&mut self, size: u32) {
-        if self.widget.shown {
-            let (card, area) = (self.widget.card(), screen(self.widget.monitor()).1);
+        let card = self.widget.card();
+        if self.widget.shown && self.at_home(&card) {
+            let area = screen(self.widget.monitor()).1;
             self.size_widget(size, card, card.left + card.right > area.left + area.right);
             // 옮긴 적이 없으면 화면 구석에 그대로 둔다
             self.s.widget_at = self.s.widget_at.map(|_| self.widget.at);
-            self.ask_room();
         }
         self.s.widget_size = size;
+        self.fit_widget();
+        self.ask_room();
         self.changed();
     }
 
@@ -363,7 +385,7 @@ impl App {
 
     /// 그 화면 안에서 `at` 에 가장 가까운 곳에 놓는다
     fn put_widget(&mut self, at: (i32, i32), m: HMONITOR) {
-        let (dpi, gap) = (self.widget_dpi(m), (GAP * dpi_at(m) as f32 / 96.0).round() as i32);
+        let (dpi, gap) = (self.widget_dpi(m), gap_at(m));
         let w = &mut self.widget;
         let resized = std::mem::replace(&mut w.dpi, dpi) != dpi;
         let at = keep_in(at, (w.px(CARD.w), w.px(CARD.h)), &screen(m).1, gap);
@@ -395,6 +417,10 @@ impl App {
         if self.update == Update::Switching {
             return; // 곧 새 버전의 위젯으로 바뀐다
         }
+        // 화면이 작아서 고른 크기보다 작게 나와 있으면 보이는 크기에서 시작한다
+        let real = dpi_at(self.widget.monitor());
+        let whole = self.widget.dpi == (real * self.s.widget_size + 50) / 100;
+        let size = if whole { self.s.widget_size } else { self.widget.dpi * 100 / real };
         let w = &mut self.widget;
         let (x, y) = w.point(at);
         w.press = Some(Press {
@@ -402,6 +428,7 @@ impl App {
             from: to_screen(w.hwnd, at),
             grip: (x - CARD.x, y - CARD.y),
             card: w.card(),
+            size,
             moved: false,
         });
         unsafe { SetCapture(w.hwnd) };
@@ -422,7 +449,9 @@ impl App {
         };
         let (x, y) = to_screen(w.hwnd, at);
         if !p.moved {
-            if (x - p.from.0).abs().max((y - p.from.1).abs()) <= slack {
+            // 가장자리는 옆으로 끌 때만 크기를 바꾼다
+            let tall = if p.part.is_edge() { 0 } else { (y - p.from.1).abs() };
+            if (x - p.from.0).abs().max(tall) <= slack {
                 return; // 살짝 흔들린 클릭을 끌기로 보지 않는다
             }
             p.moved = true;
@@ -432,9 +461,11 @@ impl App {
         }
         if p.part.is_edge() {
             // 끄는 가장자리가 마우스를 따라오고 반대쪽은 그대로 있는다
-            let (card, left) = (p.card, p.part == Part::Left);
+            let (card, left, size) = (p.card, p.part == Part::Left, p.size);
             let by = if left { p.from.0 - x } else { x - p.from.0 };
-            let size = percent_of(card.right - card.left + by, dpi_at(w.monitor()));
+            let (m, real) = (w.monitor(), dpi_at(w.monitor()));
+            let most = most_dpi(&screen(m).1, gap_at(m)) * 100 / real;
+            let size = percent_of(size, by, real).min(most.max(*WIDGET_SIZE.start()));
             return self.size_widget(size, card, left);
         }
         let (m, grip) = (monitor_at(x, y), p.grip);
@@ -444,16 +475,19 @@ impl App {
 
     /// 누른 곳에서 그대로 뗐으면 그 자리를 돌려준다. 끌어서 옮겼으면 옮긴 자리를 저장한다.
     fn release_widget(&mut self, at: Option<(i32, i32)>) -> Option<Part> {
-        let w = &mut self.widget;
-        let p = w.press.take()?;
+        let p = self.widget.press.take()?;
         if p.moved {
-            self.s.widget_at = Some(w.at);
+            if !p.part.is_edge() || self.at_home(&p.card) {
+                self.s.widget_at = Some(self.widget.at);
+            }
             self.changed();
             if p.part.is_edge() {
+                self.fit_widget();
                 self.ask_room();
             }
             return None;
         }
+        let w = &self.widget;
         let same = at.map(|at| w.point(at)).is_some_and(|(x, y)| BODY.has(x, y) && part(x, y) == p.part);
         self.animate();
         same.then_some(p.part)
@@ -812,11 +846,21 @@ mod tests {
         assert_eq!(resized(&card(2352, 1296), (294, 126), &AREA, true), (2254, 1254));
         assert_eq!(resized(&card(12, 12), (294, 126), &AREA, false), (12, 12));
         assert_eq!(resized(&resized_card((2254, 1254), (294, 126)), (196, 84), &AREA, true), (2352, 1296));
-        // 배율 150% 화면에서 294픽셀이면 원래 크기다
-        assert_eq!(
-            [(294, 144), (300, 144), (441, 144), (1, 96), (9999, 96), (-50, 96)].map(|(w, d)| percent_of(w, d)),
-            [100, 100, 150, 70, 200, 70]
-        );
+        // 배율 150% 화면에서 100%는 294픽셀이다
+        let pulls = [(100, 0, 144), (100, 6, 144), (100, 147, 144), (150, -147, 144), (100, -999, 96), (100, 999, 96)];
+        assert_eq!(pulls.map(|(size, by, dpi)| percent_of(size, by, dpi)), [100, 100, 150, 100, 70, 200]);
+        // 옆으로 끌지 않았으면 100% 근처여도 그대로 둔다
+        assert_eq!((percent_of(103, 0, 144), percent_of(103, -1, 144)), (103, 100));
+    }
+
+    #[test]
+    fn 작은_화면에서는_다_들어올_만큼만_커진다() {
+        let area = RECT { left: 0, top: 0, right: 768, bottom: 1300 };
+        let w = (CARD.w * most_dpi(&area, 30) as f32 / 96.0).round() as i32;
+        assert!((700..=708).contains(&w), "{w}");
+        let flat = RECT { left: 0, top: 0, right: 3000, bottom: 200 };
+        assert!(CARD.h * most_dpi(&flat, 12) as f32 / 96.0 <= 176.0);
+        assert!(most_dpi(&RECT::default(), 12) >= 1);
     }
 
     fn resized_card((x, y): (i32, i32), (w, h): (i32, i32)) -> RECT {

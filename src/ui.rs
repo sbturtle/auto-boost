@@ -494,7 +494,8 @@ impl App {
     fn measure(&mut self) {
         self.mem = sys::memory();
         // 위젯만 떠 있을 때는 3초마다 잰다. 구석에서 숫자가 1초마다 바뀌면 눈에 거슬린다.
-        let calm = !self.open() && self.cpu.percent.is_some();
+        let away = !self.open() || unsafe { IsIconic(self.hwnd) }.as_bool();
+        let calm = away && self.cpu.percent.is_some();
         self.cpu.measure(if calm { 2_800 } else { 800 });
         self.look_again();
         self.refresh_tray();
