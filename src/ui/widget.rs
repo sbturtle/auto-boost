@@ -432,6 +432,7 @@ impl App {
             self.size_widget(size, card, card.left + card.right > area.left + area.right);
             self.keep_spot();
         }
+        self.widget.stay = None; // 끌어서 바꾼 크기에 맞춘 자리는 새 크기에 맞지 않는다
         self.s.widget_size = size;
         self.fit_widget();
         self.ask_room();
