@@ -12,7 +12,7 @@
 -Spare 는 평소 열쇠를 잃어버렸을 때 쓰는 예비 열쇠 파일이다. 암호는 물어보거나, -PasswordFile 로 준 파일에서 읽는다.
 #>
 param(
-  [Parameter(Mandatory)][ValidatePattern('^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}$')][string]$Version,
+  [Parameter(Mandatory)][ValidatePattern('^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}\z')][string]$Version,
   [Parameter(Mandatory)][string]$Exe,
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
   [Parameter(Mandatory)][string]$Out,
