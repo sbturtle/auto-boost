@@ -2,6 +2,7 @@ name: 빌드와 릴리스
 
 # PR과 main에서는 시험과 빌드만 하고, v1.2.3 같은 태그를 올리면 릴리스 초안까지 만든다.
 # 서명 열쇠는 GitHub 에 두지 않으므로, 열쇠가 있는 PC 에서 tools/sign-update.ps1 로 만든 update.txt 를 초안에 올린 뒤 공개한다.
+# 서명할 때는 초안의 파일을 그대로 믿지 않고, 이 빌드의 기록에 남은 SHA-256 과 맞춰 본다.
 on:
   push:
     branches: [main]
