@@ -1,20 +1,24 @@
-//! 앱 기록 화면. 설정 대신 아래쪽 판에 나온다.
+//! 앱 기록 화면. 하루의 메모리 흐름과 많이 쓴 앱을 보여 준다.
 
-use super::view::{H, W, WHITE};
+use super::view::{bolt, W, WHITE};
 use super::*;
-use crate::gfx::{alpha, mix, rect, rgb, Align, Font, Gfx, Rect};
+use crate::gfx::{alpha, rect, Align, Font, Gfx, Rect};
 use crate::pet;
-use crate::record::{days, By, Day};
+use crate::record::{days, minutes, By, Day, SLOT};
 use crate::sys::Date;
 
 const L: f32 = 24.0;
 const R: f32 = W - 24.0;
-const TABS: Rect = rect(L, 320.0, R - L, 36.0);
-const SAYS: Rect = rect(L + 64.0, 368.0, R - L - 64.0, 48.0);
-const LIST: f32 = 426.0;
+/// 메모리 흐름을 그리는 칸과, 그 안에서 20% 와 100% 의 높이
+const FLOW: Rect = rect(16.0, 140.0, W - 32.0, 126.0);
+const FLOOR: f32 = 238.0;
+const CEILING: f32 = 164.0;
+const TABS: Rect = rect(L, 278.0, R - L, 34.0);
+const SAYS: Rect = rect(L + 64.0, 324.0, R - L - 64.0, 48.0);
+const LIST: f32 = 382.0;
 const ROW: f32 = 34.0;
 const SHOWN: usize = 5;
-const KEEP: Rect = rect(16.0, 628.0, W - 32.0, 52.0);
+const KEEP: Rect = rect(16.0, 562.0, W - 32.0, 50.0);
 
 pub struct Page {
     /// 보고 있는 날. 오늘이면 없다.
@@ -49,14 +53,14 @@ impl App {
     pub fn page_area(&self, c: Ctl) -> Rect {
         let tab = |i: f32| rect(TABS.x + TABS.w / 3.0 * i, TABS.y, TABS.w / 3.0, TABS.h);
         match c {
-            Ctl::Older => rect(R - 68.0, 281.0, 32.0, 32.0),
-            Ctl::Newer => rect(R - 32.0, 281.0, 32.0, 32.0),
+            Ctl::Older => rect(R - 68.0, 98.0, 32.0, 32.0),
+            Ctl::Newer => rect(R - 32.0, 98.0, 32.0, 32.0),
             Ctl::Rank(By::Time) => tab(0.0),
             Ctl::Rank(By::Memory) => tab(1.0),
             Ctl::Rank(By::Cpu) => tab(2.0),
-            Ctl::Record if self.invites() => rect(W / 2.0 - 78.0, 548.0, 156.0, 46.0),
-            Ctl::Record => rect(KEEP.x + KEEP.w - 60.0, KEEP.y + 13.0, 44.0, 26.0),
-            Ctl::Erase => rect(KEEP.x + KEEP.w - 180.0, KEEP.y + 11.0, 104.0, 30.0),
+            Ctl::Record if self.invites() => rect(W / 2.0 - 78.0, 428.0, 156.0, 46.0),
+            Ctl::Record => rect(KEEP.x + KEEP.w - 60.0, KEEP.y + 12.0, 44.0, 26.0),
+            Ctl::Erase => rect(KEEP.x + KEEP.w - 180.0, KEEP.y + 10.0, 104.0, 30.0),
             _ => rect(0.0, 0.0, 0.0, 0.0),
         }
     }
@@ -139,7 +143,7 @@ impl App {
 
     pub fn draw_page(&self, g: &Gfx) {
         if self.recorder.stuck() {
-            let foot = rect(0.0, 690.0, W, 20.0);
+            let foot = rect(0.0, 617.0, W, 20.0);
             g.text("지우지 못한 기록이 있어요. 다시 눌러 주세요", foot, Font::Small, Align::Center, self.theme.bad);
         }
         if self.invites() {
@@ -147,8 +151,9 @@ impl App {
         }
         let t = &self.theme;
         let day = self.day_name();
-        g.text(&format!("{day} 많이 쓴 앱"), rect(L, 285.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
+        g.text(&format!("{day} 많이 쓴 앱"), rect(L, 102.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
         self.draw_turn(g);
+        self.draw_flow(g);
         g.fill(TABS, 11.0, t.well);
         for (by, name) in [(By::Time, "쓴 시간"), (By::Memory, "메모리"), (By::Cpu, "CPU")] {
             self.draw_choice(g, Ctl::Rank(by), name, self.page.by == by);
@@ -177,15 +182,7 @@ impl App {
             }
             (None, _) => ("아직 기록이 없어요", "앱 기록을 켜면 여기에 나와요".to_string()),
         };
-        // 1등을 알려 주는 캐릭터
-        g.fill(rect(L + 6.0, SAYS.y + 36.0, 42.0, 9.0), 4.5, alpha(t.blue, 0.22));
-        pet::draw(g, self.host(), (L + 27.0, SAYS.y + 34.0), 0.0, (-1.25, 1.25), !top.is_empty());
-        g.fill(SAYS, 14.0, t.panel);
-        if let Ok(p) =
-            g.path(&[(SAYS.x + 1.0, SAYS.y + 17.0), (SAYS.x - 7.0, SAYS.y + 25.0), (SAYS.x + 1.0, SAYS.y + 31.0)], true)
-        {
-            g.fill_path(&p, t.panel);
-        }
+        self.draw_host(g, SAYS, !top.is_empty()); // 1등을 알려 준다
         let inside = rect(SAYS.x + 14.0, SAYS.y + 5.0, SAYS.w - 28.0, 21.0);
         g.name(title, inside, Font::Name, t.text);
         g.text(&about, rect(inside.x, SAYS.y + 24.0, inside.w, 19.0), Font::Small, Align::Left, t.sub);
@@ -193,27 +190,118 @@ impl App {
         let most = top.first().map_or(1.0, |a| a.1);
         for (i, (name, v)) in top.iter().enumerate() {
             let y = LIST + ROW * i as f32;
-            let value = amount(by, *v);
-            let w = g.width(&value, Font::Label);
-            let ink = if i == 0 { t.blue_text } else { t.sub };
-            g.text(&(i + 1).to_string(), rect(L, y, 16.0, 22.0), Font::Label, Align::Left, ink);
-            g.name(name, rect(L + 20.0, y, R - L - 32.0 - w, 22.0), Font::Name, t.text);
-            g.text(&value, rect(R - w, y, w + 2.0, 22.0), Font::Label, Align::Left, ink);
-            let bar = rect(L + 20.0, y + 23.0, R - L - 20.0, 5.0);
-            g.fill(bar, 2.5, t.well);
-            let long = bar.w * (v / most) as f32 * self.page.grown;
-            g.fill(
-                rect(bar.x, bar.y, long.max(5.0), bar.h),
-                2.5,
-                if i == 0 { t.blue } else { mix(t.well, t.blue, 0.55) },
-            );
+            self.draw_bar(g, y, i, name, &amount(by, *v), (v / most) as f32 * self.page.grown);
+        }
+    }
+
+    /// 하루의 메모리 흐름. 기준을 넘은 곳은 주황색이고, 부스트한 때에는 번개가 붙는다.
+    fn draw_flow(&self, g: &Gfx) {
+        let (t, d) = (&self.theme, &self.page.day);
+        let small = |s: &str, r: Rect, align, c| g.text(s, r, Font::Axis, align, c);
+        g.fill(FLOW, 18.0, t.panel);
+        g.text("메모리 흐름", rect(32.0, 148.0, 120.0, 18.0), Font::Label, Align::Left, t.sub);
+        if d.boosts > 0 {
+            let words = format!("부스트 {}번", d.boosts);
+            small(&words, rect(260.0, 148.0, 100.0, 18.0), Align::Right, t.sub);
+            bolt(g, (360.0 - g.width(&words, Font::Axis) - 9.0, 157.0), 10.0, t.dry);
+        }
+        let axis = Axis::of(d);
+        for h in (axis.from..=24).step_by(6) {
+            let (x, words) = (axis.x(h as f32 * 60.0), format!("{h}시"));
+            let (x, align) = match h {
+                24 => (x - 60.0, Align::Right),
+                _ if h == axis.from => (x, Align::Left),
+                _ => (x - 30.0, Align::Center),
+            };
+            small(&words, rect(x, 243.0, 60.0, 18.0), align, t.sub);
+        }
+        g.fill(rect(32.0, FLOOR, 328.0, 1.0), 0.0, t.track);
+        if d.flow.is_empty() {
+            let words = match &d.peak {
+                _ if self.page.date.is_none() && self.s.record => "잠시 뒤부터 여기에 그려요".into(),
+                None if self.page.date.is_none() => "기록을 켜면 여기에 그려요".into(),
+                Some((percent, at)) => format!("{at}에 {percent:.0}%로 가장 많이 찼어요"),
+                None => "이날은 모은 것이 없어요".into(),
+            };
+            return g.text(&words, rect(0.0, 190.0, W, 20.0), Font::Small, Align::Center, t.sub);
         }
 
-        let d = &self.page.day;
-        let peak = d.peak.as_ref().map(|(percent, at)| format!("메모리는 {at}에 {percent:.0}%로 가장 많이 찼어요"));
-        let boosts = (d.boosts > 0).then(|| format!("부스트 {}번", d.boosts));
-        let s = peak.into_iter().chain(boosts).collect::<Vec<_>>().join(" · ");
-        g.text(&s, rect(0.0, 600.0, W, 20.0), Font::Small, Align::Center, t.sub);
+        let line = self.s.rules.threshold as f32;
+        let (y, mut now) = (Axis::y(line), axis.points(d));
+        // 칸에는 5분 동안 가장 높았던 값이 남는다. 오늘의 끝은 지금 값에 맞춘다.
+        let today = self.page.date.is_none() && self.s.record;
+        if let Some(end) = now.last_mut().and_then(|run| run.last_mut()).filter(|_| today) {
+            end.1 = Axis::y(self.mem.percent as f32);
+        }
+        let Ok(above) = g.rounded(rect(FLOW.x, FLOW.y, FLOW.w, y - FLOW.y), 0.0) else { return };
+        for run in &now {
+            let ends = [(run[run.len() - 1].0, FLOOR), (run[0].0, FLOOR)];
+            if let Ok(p) = g.path(&[&run[..], &ends].concat(), true) {
+                let _ = g.pour(&p, &[(CEILING, alpha(t.blue, 0.3)), (FLOOR, alpha(t.blue, 0.06))]);
+            }
+        }
+        g.dots((32.0, y), (360.0, y), 1.6, alpha(t.dry, 0.55));
+        let trace = |width, c| {
+            for p in now.iter().filter_map(|run| g.path(run, false).ok()) {
+                g.trace(&p, width, c);
+            }
+        };
+        trace(2.0, t.blue);
+        let _ = g.inside(&above, || {
+            trace(2.4, t.over.1);
+            Ok(())
+        });
+        for at in &d.boosted {
+            bolt(g, (axis.x(*at as f32), 229.0), 11.0, t.dry);
+        }
+        // 글자는 서로 겹치지 않고 선도 가리지 않는 자리에 적는다
+        let mut taken = vec![rect(32.0, 148.0, 76.0, 18.0), rect(280.0, 148.0, 80.0, 18.0)];
+        let mut write = |words: &str, font, align, c, places: &[Rect]| {
+            let free = |r: &&Rect| {
+                let inside = r.x >= 32.0 && r.x + r.w <= 361.0 && r.y >= FLOW.y + 6.0 && r.y + r.h <= FLOOR;
+                let clear = |(x, y): &(f32, f32)| *x < r.x || *x > r.x + r.w || *y < r.y + 3.0 || *y > r.y + r.h - 3.0;
+                inside && !taken.iter().any(|b| hits(r, b)) && now.iter().flatten().all(clear)
+            };
+            if let Some(r) = places.iter().find(free) {
+                g.text(words, *r, font, align, c);
+                taken.push(*r);
+            }
+        };
+        let last = now.last().and_then(|run| run.last()).copied().filter(|_| today);
+        if let Some((x, y)) = last {
+            g.dot((x, y), 6.0, t.panel);
+            g.dot((x, y), 4.5, t.blue);
+            let words = format!("지금 {:.0}%", self.mem.percent);
+            let w = g.width(&words, Font::Axis) + 1.0;
+            let at = |x, y| rect(x, y, w, 16.0);
+            let places =
+                [at(x + 9.0, y - 8.0), at(x + 9.0, y + 2.0), at(x - w - 6.0, y + 6.0), at(x - w - 6.0, y - 22.0)];
+            write(&words, Font::Axis, Align::Left, t.text, &places);
+        }
+        if let Some((percent, at)) = &d.peak {
+            let (x, y) = (axis.x(minutes(at).unwrap_or(0) as f32), Axis::y(*percent as f32));
+            let words = format!("{at}에 {percent:.0}%");
+            let w = g.width(&words, Font::Tiny) + 1.0;
+            let at = |x: f32, y| rect(x.clamp(32.0, 360.0 - w), y, w, 16.0);
+            let places = [
+                at(x + 6.0, y - 18.0),
+                at(x - w - 6.0, y - 18.0),
+                at(x - w / 2.0, y - 21.0),
+                at(x + 9.0, y - 6.0),
+                at(x - w - 9.0, y - 6.0),
+            ];
+            // 지금이 가장 높으면 「지금」 하나로 충분하다
+            if last.is_none_or(|(now, _)| x < now - 6.0) {
+                write(&words, Font::Tiny, Align::Left, t.text, &places);
+            }
+        }
+        // 그날의 기준은 남기지 않으므로, 지난날에는 지금 기준을 그었다고 밝힌다
+        let when = if self.page.date.is_some() { "지금 " } else { "" };
+        let words = format!("{when}기준 {line:.0}%");
+        let w = g.width(&words, Font::Axis) + 1.0;
+        let places =
+            [(360.0 - w, 1.0), (32.0, 1.0), (360.0 - w, -17.0), (32.0, -17.0)].map(|(x, d)| rect(x, y + d, w, 16.0));
+        write(&words, Font::Axis, Align::Left, t.sub, &places);
     }
 
     fn draw_keep(&self, g: &Gfx) {
@@ -232,7 +320,7 @@ impl App {
         }
         self.draw_switch(g, Ctl::Record, self.knobs[6]);
         if !self.recorder.stuck() {
-            let foot = rect(0.0, 690.0, W, 20.0);
+            let foot = rect(0.0, 617.0, W, 20.0);
             g.text("이 PC에만 저장하고 30일이 지나면 지워요", foot, Font::Small, Align::Center, t.sub);
         }
     }
@@ -241,22 +329,78 @@ impl App {
     fn draw_invite(&self, g: &Gfx) {
         let t = &self.theme;
         let mid = W / 2.0;
-        g.fill(rect(mid - 46.0, 383.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
-        pet::draw(g, self.host(), (mid, 380.0), 0.0, (-2.6, 2.6), true);
+        g.fill(rect(mid - 46.0, 263.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
+        pet::draw_still(g, self.host(), (mid, 260.0), (-2.6, 2.6), true);
         let line = |y: f32, s: &str, font, c| g.text(s, rect(0.0, y, W, 24.0), font, Align::Center, c);
-        line(418.0, "오늘 가장 많이 쓴 앱은 뭘까요?", Font::Head, t.text);
-        line(448.0, "앱마다 쓴 시간과 메모리, CPU를 하루씩 모아 보여 드려요", Font::Small, t.sub);
-        line(482.0, "앱 이름과 사용량, 메모리 최고치와 시각, 부스트 횟수만 저장해요", Font::Small, t.sub);
-        line(502.0, "창 제목이나 연 파일은 보지 않고, 어디로도 보내지 않아요", Font::Small, t.sub);
-        let a = self.area(Ctl::Record);
-        let shade = if self.hover == Some(Ctl::Record) { 0.08 } else { 0.0 };
-        g.fill(a, 23.0, mix(t.blue, rgb(0x0B2E73), shade));
-        g.text("기록 시작하기", a, Font::Strong, Align::Center, WHITE);
-        g.text("언제든 끄고 지울 수 있어요", rect(0.0, H - 118.0, W, 20.0), Font::Small, Align::Center, t.sub);
+        line(298.0, "오늘 가장 많이 쓴 앱은 뭘까요?", Font::Head, t.text);
+        line(328.0, "앱마다 쓴 시간과 메모리, 하루의 메모리 흐름을 보여 드려요", Font::Small, t.sub);
+        line(362.0, "앱 이름과 사용량, 메모리 흐름, 부스트한 때만 저장해요", Font::Small, t.sub);
+        line(382.0, "창 제목이나 연 파일은 보지 않고, 어디로도 보내지 않아요", Font::Small, t.sub);
+        self.draw_button(g, Ctl::Record, t.blue);
+        g.text("기록 시작하기", self.area(Ctl::Record), Font::Strong, Align::Center, WHITE);
+        g.text("언제든 끄고 지울 수 있어요", rect(0.0, 482.0, W, 20.0), Font::Small, Align::Center, t.sub);
+    }
+}
+
+/// 두 칸이 겹치는지
+fn hits(a: &Rect, b: &Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// 흐름 그래프의 눈금
+struct Axis {
+    /// 몇 시부터 그리는지. 새벽에 쓴 날이 아니면 6시부터 그린다.
+    from: u16,
+}
+
+impl Axis {
+    fn of(d: &Day) -> Self {
+        let first = d.flow.keys().next().map(|slot| slot * SLOT).into_iter().chain(d.boosted.iter().copied()).min();
+        Axis { from: if first.is_some_and(|m| m < 6 * 60) { 0 } else { 6 } }
+    }
+
+    fn x(&self, minutes: f32) -> f32 {
+        let from = self.from as f32 * 60.0;
+        32.0 + (minutes - from).max(0.0) / (24.0 * 60.0 - from) * 328.0
+    }
+
+    /// 20% 아래로는 거의 내려가지 않으므로 그 위만 크게 그린다
+    fn y(percent: f32) -> f32 {
+        FLOOR - ((percent - 20.0) / 80.0).max(0.0) * (FLOOR - CEILING)
+    }
+
+    /// 이어 그릴 점들. PC 를 껐던 동안은 끊는다.
+    fn points(&self, d: &Day) -> Vec<Vec<(f32, f32)>> {
+        let mut runs: Vec<Vec<(f32, f32)>> = vec![];
+        let mut before = None;
+        for (&slot, &percent) in &d.flow {
+            let at = (self.x(((slot * SLOT) as f32) + SLOT as f32 / 2.0), Self::y(percent as f32));
+            match runs.last_mut().filter(|_| before.is_some_and(|b| slot - b <= 3)) {
+                Some(run) => run.push(at),
+                None => runs.push(vec![at]),
+            }
+            before = Some(slot);
+        }
+        // 한 칸뿐이어도 보이게 한다
+        for run in runs.iter_mut().filter(|r| r.len() == 1) {
+            run.push((run[0].0 + 1.5, run[0].1));
+        }
+        runs
     }
 }
 
 impl App {
+    /// 캐릭터가 말하는 것처럼 보이는 칸
+    pub fn draw_host(&self, g: &Gfx, says: Rect, awake: bool) {
+        let (t, y) = (&self.theme, says.mid().1);
+        g.fill(rect(L + 6.0, y + 12.0, 42.0, 9.0), 4.5, alpha(t.blue, 0.22));
+        pet::draw_still(g, self.host(), (L + 27.0, y + 10.0), (-1.25, 1.25), awake);
+        g.fill(says, 14.0, t.panel);
+        if let Ok(p) = g.path(&[(says.x + 1.0, y - 7.0), (says.x - 7.0, y + 1.0), (says.x + 1.0, y + 7.0)], true) {
+            g.fill_path(&p, t.panel);
+        }
+    }
+
     /// 앞뒤로 넘기는 단추
     pub fn draw_turn(&self, g: &Gfx) {
         let t = &self.theme;
@@ -292,6 +436,22 @@ fn amount(by: By, v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 하루의_흐름을_잇는다() {
+        let day = |slots: &[u16]| {
+            let mut d = Day::default();
+            d.flow.extend(slots.iter().map(|s| (*s, 60)));
+            d
+        };
+        // 껐던 동안은 이어 그리지 않고, 새벽에 쓴 날만 0시부터 그린다
+        let d = day(&[108, 109, 112, 120]);
+        let runs = Axis::of(&d).points(&d);
+        assert_eq!((Axis::of(&d).from, runs.iter().map(Vec::len).collect::<Vec<_>>()), (6, vec![3, 2]));
+        assert_eq!((Axis::of(&day(&[3, 288 / 2])).from, Axis::of(&Day::default()).from), (0, 6));
+        assert_eq!((Axis { from: 6 }.x(6.0 * 60.0), Axis { from: 6 }.x(24.0 * 60.0)), (32.0, 360.0));
+        assert_eq!([Axis::y(100.0), Axis::y(20.0), Axis::y(3.0)], [CEILING, FLOOR, FLOOR]);
+    }
 
     #[test]
     fn 읽기_쉬운_단위로_적는다() {

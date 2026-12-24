@@ -109,16 +109,43 @@ fn me() -> HINSTANCE {
     unsafe { GetModuleHandleW(None) }.map(Into::into).unwrap_or_default()
 }
 
+/// 다 쓰면 버리는 아이콘
+pub struct Icon(pub HICON);
+
+impl Icon {
+    /// 픽셀(파랑, 초록, 빨강, 투명도)로 만든다
+    pub fn new(size: i32, pixels: &[u8]) -> Option<Icon> {
+        let side = usize::try_from(size).ok()?;
+        if side == 0 || pixels.len() != side * side * 4 {
+            return None;
+        }
+        // 투명도가 따로 있으므로 가림판은 비워 둔다. 한 줄은 두 바이트의 배수다.
+        let mask = vec![0u8; side.div_ceil(16) * 2 * side];
+        unsafe { CreateIcon(Some(me()), size, size, 1, 32, mask.as_ptr(), pixels.as_ptr()) }.ok().map(Icon)
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyIcon(self.0) };
+    }
+}
+
 /// 실행 파일에 넣어 둔 아이콘(`build.rs`)
-pub fn icon(id: u16, size: i32) -> HICON {
+pub fn icon(id: u16, size: i32) -> Icon {
     let icon = unsafe { LoadImageW(Some(me()), PCWSTR(id as usize as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR) };
-    icon.map(|h| HICON(h.0)).unwrap_or_default()
+    Icon(icon.map(|h| HICON(h.0)).unwrap_or_default())
+}
+
+/// 창 종류에 붙이는 아이콘은 프로그램이 끝날 때까지 쓴다
+fn lasting(id: u16, size: i32) -> HICON {
+    std::mem::ManuallyDrop::new(icon(id, size)).0
 }
 
 /// 창 종류를 등록한다. `icons` 는 작업 표시줄과 제목 줄에 나올 창인지.
 pub fn register<T: Answer>(class: &str, style: WNDCLASS_STYLES, cursor: Cursor, icons: bool) -> Result<()> {
     let class = HSTRING::from(class);
-    let icon = |size| if icons { icon(1, unsafe { GetSystemMetrics(size) }) } else { HICON::default() };
+    let icon = |size| if icons { lasting(1, unsafe { GetSystemMetrics(size) }) } else { HICON::default() };
     let kind = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         style,
@@ -557,6 +584,29 @@ pub fn call(class: &str, message: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 픽셀로_만든_아이콘을_그대로_그린다() {
+        // 왼쪽은 비우고, 오른쪽은 파랗게 칠한다
+        const N: i32 = 16;
+        let paint = |i: i32| if i % N < N / 2 { [0; 4] } else { [250, 120, 30, 255] };
+        let pixels: Vec<u8> = (0..N * N).flat_map(paint).collect();
+        assert!(Icon::new(N, &pixels[4..]).is_none() && Icon::new(0, &[]).is_none() && Icon::new(-1, &[]).is_none());
+        let icon = Icon::new(N, &pixels).unwrap();
+        let seen = unsafe {
+            let screen = GetDC(None);
+            let (dc, bmp) = (CreateCompatibleDC(Some(screen)), CreateCompatibleBitmap(screen, N, N));
+            ReleaseDC(None, screen);
+            let old = SelectObject(dc, bmp.into());
+            let _ = PatBlt(dc, 0, 0, N, N, WHITENESS);
+            DrawIconEx(dc, 0, 0, icon.0, N, N, 0, None, DI_NORMAL).unwrap();
+            let seen = [2, 13].map(|x| GetPixel(dc, x, 8).0);
+            SelectObject(dc, old);
+            let _ = (DeleteObject(bmp.into()), DeleteDC(dc));
+            seen
+        };
+        assert_eq!(seen, [0xFFFFFF, 0xFA781E]);
+    }
 
     #[test]
     fn 다른_프로그램으로_연다() {

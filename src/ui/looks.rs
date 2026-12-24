@@ -1,4 +1,4 @@
-//! 위젯 꾸미기 화면. 설정 대신 아래쪽 판에 나온다. 고르면 떠 있는 위젯이 바로 바뀐다.
+//! 위젯 꾸미기 화면. 설정에서 들어온다. 고르면 떠 있는 위젯과 창의 캐릭터가 바로 바뀐다.
 
 use super::view::{W, WHITE};
 use super::widget::SIZES;
@@ -10,14 +10,16 @@ use crate::picture;
 const L: f32 = 24.0;
 const R: f32 = W - 24.0;
 /// 캐릭터를 고르는 칸
-const TILE: (f32, f32) = (80.0, 86.0);
-const TILES: f32 = 320.0;
+const TILE: (f32, f32) = ((R - L - BETWEEN * (COLUMNS - 1) as f32) / COLUMNS as f32, 96.0);
+const COLUMNS: usize = 5;
+const TILES: f32 = 146.0;
 const BETWEEN: f32 = 8.0;
 /// 색과 크기를 고르는 줄. 왼쪽에 이름을 적는다.
 const PICK: f32 = L + 46.0;
-const TINT_Y: f32 = 531.0;
-const SIZE_AT: Rect = rect(PICK, 560.0, R - PICK, 36.0);
-const SHOW: Rect = rect(16.0, 616.0, W - 32.0, 52.0);
+const TINT_Y: f32 = 380.0;
+const SIZE_AT: Rect = rect(PICK, 416.0, R - PICK, 36.0);
+const SHOW: Rect = rect(16.0, 476.0, W - 32.0, 52.0);
+const BACK: Rect = rect(L - 8.0, 98.0, 124.0, 32.0);
 
 /// 고를 수 있는 색. 맨 앞은 원래 색이고, 맨 뒤에는 직접 고르는 칸이 하나 더 있다.
 const TINTS: [Option<u32>; 7] =
@@ -37,12 +39,12 @@ impl App {
         Look { pet: self.s.pet, tint: self.s.tint, own: self.own.as_ref() }
     }
 
-    /// 기록 화면에서 말하는 캐릭터. 위젯에 띄우지 않기로 했거나 그림이 없으면 오리가 대신한다.
+    /// 기록 화면에서 말하는 캐릭터. 위젯에 띄우지 않기로 했거나 그림이 없으면 비오리가 대신한다.
     pub fn host(&self) -> Look<'_> {
         let look = self.look();
         let absent = look.pet == Pet::None || look.pet == Pet::Own && look.own.is_none();
         if absent {
-            Look { pet: Pet::Duck, tint: None, own: None }
+            Look { pet: Pet::Biori, tint: None, own: None }
         } else {
             look
         }
@@ -52,7 +54,7 @@ impl App {
         match c {
             Ctl::Pet(p) => {
                 let i = Pet::ALL.iter().position(|q| *q == p).unwrap_or(0);
-                let (x, y) = ((i % 4) as f32, (i / 4) as f32);
+                let (x, y) = ((i % COLUMNS) as f32, (i / COLUMNS) as f32);
                 rect(L + x * (TILE.0 + BETWEEN), TILES + y * (TILE.1 + BETWEEN), TILE.0, TILE.1)
             }
             Ctl::Tint(i) => {
@@ -63,6 +65,7 @@ impl App {
                 let w = SIZE_AT.w / SIZES.len() as f32;
                 rect(SIZE_AT.x + w * i as f32, SIZE_AT.y, w, SIZE_AT.h)
             }
+            Ctl::Back => BACK,
             Ctl::Widget => rect(SHOW.x + SHOW.w - 60.0, SHOW.y + 13.0, 44.0, 26.0),
             _ => rect(0.0, 0.0, 0.0, 0.0),
         }
@@ -93,6 +96,8 @@ impl App {
     }
 
     fn dress(&mut self) {
+        self.widget.actor.wear(self.s.pet);
+        self.actor.wear(self.s.pet);
         self.widget.stale();
         self.changed();
     }
@@ -128,7 +133,11 @@ impl App {
 
     pub fn draw_looks(&self, g: &Gfx) {
         let t = &self.theme;
-        g.text("위젯 꾸미기", rect(L, 285.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
+        if self.hover == Some(Ctl::Back) {
+            g.fill(BACK, 12.0, t.panel);
+        }
+        page::chevron(g, (L + 4.0, BACK.mid().1 + 0.5), -1.0, t.text);
+        g.text("위젯 꾸미기", rect(L + 16.0, 102.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
         for p in Pet::ALL {
             self.draw_tile(g, p);
         }
@@ -162,7 +171,7 @@ impl App {
         self.draw_switch(g, Ctl::Widget, self.knobs[5]);
         let note = note.filter(|_| self.s.pet.color().is_some());
         let (words, ink) = note.unwrap_or(("위젯의 양옆을 끌어도 크기를 바꿀 수 있어요", t.sub));
-        g.text(words, rect(0.0, 690.0, W, 20.0), Font::Small, Align::Center, ink);
+        g.text(words, rect(0.0, 542.0, W, 20.0), Font::Small, Align::Center, ink);
     }
 
     fn draw_tile(&self, g: &Gfx, p: Pet) {
@@ -183,7 +192,7 @@ impl App {
         if chosen {
             g.frame(a, 14.0, 2.0, t.blue);
         }
-        let (x, y) = (a.x + a.w / 2.0, a.y + 48.0);
+        let (x, y) = (a.x + a.w / 2.0, a.y + 56.0);
         match p {
             Pet::None => g.line((x - 7.0, y - 12.0), (x + 7.0, y - 12.0), 2.4, t.off),
             Pet::Own if self.own.is_none() => {
@@ -193,12 +202,13 @@ impl App {
             }
             _ => {
                 let tint = self.s.tint.filter(|_| chosen);
-                g.fill(rect(x - 25.0, y - 2.0, 50.0, 9.0), 4.5, alpha(t.blue, 0.22));
-                pet::draw(g, Look { pet: p, tint, own: self.own.as_ref() }, (x, y - 4.0), 0.0, (1.5, 1.5), true);
+                g.fill(rect(x - 22.0, y - 2.0, 44.0, 8.0), 4.0, alpha(t.blue, 0.22));
+                let look = Look { pet: p, tint, own: self.own.as_ref() };
+                pet::draw_still(g, look, (x, y - 4.0), (1.45, 1.45), true);
             }
         }
         let ink = if chosen { t.blue_text } else { t.sub };
-        g.text(p.name(), rect(a.x, a.y + 61.0, a.w, 20.0), Font::Label, Align::Center, ink);
+        g.text(p.name(), rect(a.x, a.y + 70.0, a.w, 20.0), Font::Label, Align::Center, ink);
     }
 
     fn draw_tints(&self, g: &Gfx) {

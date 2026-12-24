@@ -1,20 +1,24 @@
 //! 화면 한쪽에 늘 떠 있는 작은 위젯. 창의 수조를 줄인 모양이고, 누르면 창이 열린다.
 //! 그림자는 따로 둔 창에 그린다. 카드와 같은 창에 그리면 그림자가 덮은 곳에 있는 것이 눌리지 않는다.
 
-use super::view::{bolt, Tank, WHITE};
+use super::tank::{draw_ripples, Tank};
+use super::view::{bolt, WHITE};
 use super::water::{Stir, Water};
 use super::*;
 use crate::gfx::{alpha, mix, rect, rgb, Align, Buffer, Color, Font};
-use crate::pet;
+use crate::pet::{self, Spot};
 
 // ---------------------------------------------------------------- 배치 (배율 100% 기준)
 
-/// 창 안에서 카드가 놓이는 곳. 위에는 캐릭터의 머리가 나올 자리를 둔다.
-const CARD: Rect = rect(0.0, 16.0, 196.0, 84.0);
+/// 창 안에서 카드가 놓이는 곳. 위에는 캐릭터가 뛰어오르고 물이 튈 자리를 둔다.
+/// 125%와 175%에서도 가장자리가 픽셀에 딱 맞도록 4의 배수로 한다.
+const CARD: Rect = rect(0.0, 32.0, 196.0, 84.0);
 const ROUND: f32 = 20.0;
 const TANK: Tank = Tank { area: CARD, round: ROUND, full: CARD.y + 9.0, zero: CARD.y + CARD.h, scale: 0.5 };
 const BUTTON: (f32, f32) = (163.0, CARD.y + 47.0);
 const BUTTON_R: f32 = 19.0;
+/// 캐릭터가 뜨는 가로 자리
+const PET: f32 = 109.0;
 const HIDE: (f32, f32) = (182.0, CARD.y + 14.0);
 /// 그림자가 카드 밖으로 나오는 만큼
 const SHADE: f32 = 16.0;
@@ -113,6 +117,7 @@ pub struct Widget {
     stay: Option<((i32, i32), u32)>,
     dpi: u32,
     pub water: Water,
+    pub actor: Actor,
     hover: Option<Part>,
     /// 마우스가 마지막으로 움직인 때
     touched: Instant,
@@ -133,7 +138,7 @@ impl Widget {
         win::register::<Card>(CLASS, CS_DBLCLKS, Cursor::Hand, false)?;
         let make = |extra: WINDOW_EX_STYLE, owner: Option<HWND>| {
             let extra = extra | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            let title = "자동 부스트 위젯";
+            let title = "비오리 위젯";
             win::create(win::New { class: CLASS, title, style: WS_POPUP, extra, at: (0, 0), size: (0, 0), owner })
         };
         // 카드의 주인을 그림자로 두어, 카드가 그림자에 덮이지 않게 한다
@@ -146,6 +151,7 @@ impl Widget {
             at: (0, 0),
             dpi: 96,
             water: Water::at(0.0),
+            actor: Actor::new(true),
             hover: None,
             touched: Instant::now(),
             press: None,
@@ -294,6 +300,10 @@ impl App {
         (w.shown, w.filling, w.hover, w.press, w.drawn) = (show, show, None, None, None);
         if show {
             w.water.refill();
+            w.actor.settle();
+            if self.boosting {
+                w.actor.begin();
+            }
             let (at, m) = self.widget_spot();
             self.put_widget(at, m);
             self.draw_widget();
@@ -461,6 +471,7 @@ impl App {
             let (x, y) = w.point(at);
             let over = Some(part(x, y));
             let calm = std::mem::replace(&mut w.touched, Instant::now()).elapsed() >= LULL;
+            w.actor.notice(true);
             if std::mem::replace(&mut w.hover, over) != over || calm {
                 self.animate();
             }
@@ -527,8 +538,10 @@ impl App {
             (_, Some(_)) if self.widget.touched.elapsed() < LULL => Stir::Calm,
             _ => Stir::Still,
         };
+        let acting = self.widget.actor.step(dt).then_some(33);
+        let stir = if acting.is_some() && stir == Stir::Still { Stir::Calm } else { stir };
         let wait = self.widget.water.step(dt, self.mem.percent as f32, stir);
-        wait.map(|ms| ms.max(33)) // 작아서 초당 30장이면 충분하다
+        wait.map(|ms| ms.max(33)).or(acting) // 작아서 초당 30장이면 충분하다
     }
 
     // --- 그리기 ---
@@ -594,18 +607,45 @@ impl App {
         let n = format!("{:.0}", self.mem.percent);
         let unit = 18.0 + g.width(&n, Font::Big);
         let words = Words { n, unit, cpu: self.cpu_line(), line: self.widget_line() };
+        let pose = self.widget.actor.pose(self.watch.is_some());
+        let hiding = pose.hiding();
+        if let Some((Spot::Top(x), peek, _)) = hiding {
+            // 위젯 뒤에 숨은 문어는 위쪽 가장자리 위로 나온 만큼만 보인다
+            pet::draw_hidden(g, self.look(), (x, CARD.y + 24.0 - 15.3 * peek), 0.0, &pose);
+        }
         // 기준선과 테두리는 캐릭터 뒤로 지나가고, 물은 캐릭터 앞을 가린다
         self.draw_sky(g, &TANK, water)?;
         self.draw_lines(g, dry, &words);
-        self.draw_pet(g);
+        self.draw_swimmer(g, &TANK, water, &self.widget.actor, (PET, 1.0));
         let front = self.draw_water(g, &TANK, water)?;
         self.draw_words(g, dry, &words);
         g.inside(&front, || {
+            draw_ripples(g, &TANK, water, (PET, 1.0), &pose);
+            self.draw_rising(g);
             self.draw_lines(g, WHITE, &words);
             self.draw_words(g, WHITE, &words);
             Ok(())
         })?;
-        self.draw_boost(g);
+        match hiding {
+            Some((Spot::Button(turn), peek, grip)) => {
+                let (turn, (x, y)) = (turn.to_radians(), BUTTON);
+                let (far, (sin, cos)) = (13.4 * peek - 4.0, turn.sin_cos());
+                pet::draw_hidden(g, self.look(), (x + sin * far, y - cos * far), turn, &pose);
+                self.draw_boost(g);
+                for (left, by) in [(true, -37.0f32), (false, 37.0)] {
+                    let at = turn + by.to_radians();
+                    let hold = (x + BUTTON_R * at.sin(), y - BUTTON_R * at.cos());
+                    pet::draw_grip(g, self.look(), hold, at, left, grip);
+                }
+            }
+            Some((Spot::Top(x), _, grip)) => {
+                self.draw_boost(g);
+                for (left, by) in [(true, -13.4), (false, 13.4)] {
+                    pet::draw_grip(g, self.look(), (x + by, CARD.y), 0.0, left, grip);
+                }
+            }
+            _ => self.draw_boost(g),
+        }
         Ok(())
     }
 
@@ -616,10 +656,12 @@ impl App {
     }
 
     fn draw_words(&self, g: &Gfx, ink: Color, words: &Words) {
-        g.text(&words.n, rect(16.0, CARD.y + 7.0, 90.0, 40.0), Font::Big, Align::Left, ink);
-        g.text("%", rect(words.unit, CARD.y + 16.0, 30.0, 26.0), Font::BigUnit, Align::Left, ink);
-        g.text(&words.cpu, rect(17.0, CARD.y + 43.0, 130.0, 18.0), Font::Tiny, Align::Left, alpha(ink, 0.9));
-        g.text(&words.line, rect(17.0, CARD.y + 59.0, 130.0, 18.0), Font::Tiny, Align::Left, alpha(ink, 0.9));
+        g.text(&words.n, rect(16.0, CARD.y + 11.0, 90.0, 40.0), Font::Big, Align::Left, ink);
+        g.text("%", rect(words.unit, CARD.y + 20.0, 30.0, 26.0), Font::BigUnit, Align::Left, ink);
+        // 숨기는 단추가 나오면 그 옆으로 비켜 준다
+        let end = if self.widget.hover.is_some() { HIDE.0 - 9.0 } else { HIDE.0 };
+        g.text(&words.cpu, rect(end - 70.0, CARD.y + 5.0, 70.0, 18.0), Font::Tiny, Align::Right, ink);
+        g.text(&words.line, rect(17.0, CARD.y + 59.0, 130.0, 18.0), Font::Tiny, Align::Left, ink);
 
         if self.widget.hover.is_some() {
             let hot = self.widget.hover == Some(Part::Hide);
@@ -652,7 +694,7 @@ impl App {
             (Some(Part::Boost), ..) => "지금 부스트".into(),
             (_, Some((_, o)), ..) if now.saturating_sub(self.boosted_at) < FRESH => match o.error {
                 Some(_) => "부스트하지 못했어요".into(),
-                None => format!("{:.1}% → {:.1}%", o.before, o.after),
+                None => home::freed(o, self.mem.total),
             },
             // 구석에서 초가 계속 바뀌면 눈에 거슬린다. 정확한 시간은 창에서 보인다.
             (_, _, Some(w), _) => format!("{}분 뒤 확인", w.next.saturating_sub(now).div_ceil(MINUTE).max(1)),
@@ -670,7 +712,7 @@ impl App {
         };
         g.shadow(rect(x - r, y - r, r * 2.0, r * 2.0), r, 9.0, 0.22);
         g.dot((x, y), r, mix(WHITE, rgb(0xD3E6FF), shade));
-        let ink = mix(rgb(0x76828F), rgb(0x2F7CF6), self.knobs[0]);
+        let ink = mix(rgb(0x76828F), rgb(0x246CE6), self.knobs[0]);
         if self.boosting {
             // 끝날 때까지 단추 가장자리를 도는 표시
             let from = self.widget.water.rise * 1.6;
@@ -682,13 +724,19 @@ impl App {
         bolt(g, (x, y), if self.boosting { 14.0 } else { 18.0 }, ink);
     }
 
-    /// 물에 떠서 사용률을 지켜보는 캐릭터. 물결을 따라 오르내리며 기울고, 꺼져 있으면 잔다.
-    fn draw_pet(&self, g: &Gfx) {
+    /// 부스트하는 동안 올라오는 기포
+    fn draw_rising(&self, g: &Gfx) {
         let water = &self.widget.water;
-        let surface = |x: f32| TANK.y(water.level) + water.wave(x / TANK.scale, false) * TANK.scale;
-        let x = 118.0;
-        let tilt = ((surface(x + 9.0) - surface(x - 9.0)) / 18.0).atan();
-        pet::draw(g, self.look(), (x, surface(x)), tilt, (1.0, 1.0), self.watch.is_some());
+        if water.bubbling() {
+            let low = CARD.y + CARD.h;
+            let deep = low - TANK.y(water.level);
+            let spots =
+                [(111.0, 0.0, 1.5), (121.0, 0.35, 2.1), (127.0, 0.62, 1.3), (84.0, 0.2, 1.6), (150.0, 0.5, 1.8)];
+            for (x, start, r) in spots {
+                let up = (start + water.rise * 0.11).fract();
+                g.dot((x, low - up * deep), r, alpha(WHITE, 0.4 * (up * std::f32::consts::PI).sin()));
+            }
+        }
     }
 }
 
@@ -722,6 +770,7 @@ fn window(m: &Message) -> Option<LRESULT> {
         WM_MOUSELEAVE => {
             app(|a| {
                 a.widget.hover = None;
+                a.widget.actor.notice(false);
                 a.animate();
             });
         }

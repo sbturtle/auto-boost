@@ -30,8 +30,9 @@ pub fn path() -> Option<PathBuf> {
 }
 
 impl Picture {
-    fn new(w: usize, h: usize, pixels: Vec<u8>) -> Option<Self> {
+    fn new(w: usize, h: usize, mut pixels: Vec<u8>) -> Option<Self> {
         let good = w > 0 && h > 0 && w.max(h) <= SIDE as usize && pixels.len() == w * h * 4;
+        soak(&mut pixels);
         good.then(|| Picture { w, h, pixels, small: RefCell::default() })
     }
 
@@ -119,6 +120,19 @@ impl Picture {
             }
         }
         Some(p)
+    }
+}
+
+/// 색에 투명도를 곱한다. Windows는 곱하지 않은 색을 주는데, 그대로 그리면 반투명한 가장자리가 하얗게 뜬다.
+/// 곱해 둔 색은 투명도보다 클 수 없으므로, 큰 것이 하나라도 있으면 아직 곱하지 않은 그림이다.
+fn soak(pixels: &mut [u8]) {
+    let dots = pixels.as_chunks_mut::<4>().0;
+    if dots.iter().any(|[b, g, r, a]| b.max(g).max(r) > a) {
+        for [colors @ .., a] in dots {
+            for c in colors {
+                *c = ((*c as u32 * *a as u32 + 127) / 255) as u8;
+            }
+        }
     }
 }
 
@@ -234,6 +248,18 @@ mod tests {
             assert_eq!((q.w, q.h), (w, (100 * w).div_ceil(200)));
             assert!(q.pixels.as_chunks::<4>().0.iter().all(|c| *c == [10, 200, 30, 255]), "{w}");
         }
+    }
+
+    #[test]
+    fn 반투명한_가장자리의_색에_투명도를_곱한다() {
+        let edge = [[0, 0, 255, 128], [0, 100, 200, 51], [9, 9, 9, 255], [255, 255, 255, 0]];
+        let p = Picture::new(2, 2, edge.concat()).unwrap();
+        let soaked = [[0, 0, 128, 128], [0, 20, 40, 51], [9, 9, 9, 255], [0, 0, 0, 0]].concat();
+        assert_eq!(p.pixels, soaked);
+        // 이미 곱해서 저장한 그림은 다시 곱하지 않는다. 예전 버전이 곱하지 않고 저장한 그림은 읽을 때 고쳐진다.
+        assert_eq!(Picture::parse(&p.format()).unwrap().pixels, soaked);
+        let old = [&2u32.to_le_bytes()[..], &2u32.to_le_bytes(), &edge.concat()].concat();
+        assert_eq!(Picture::parse(&old).unwrap().pixels, soaked);
     }
 
     #[test]

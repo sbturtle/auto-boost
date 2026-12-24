@@ -1,19 +1,23 @@
-//! 디스크를 정리하는 화면. 설정 대신 아래쪽 판에 나온다. 무엇을 지울지는 `clean.rs` 가 정한다.
+//! 디스크를 정리하는 화면. 무엇을 지울지는 `clean.rs` 가 정한다.
 
 use super::page::chevron;
 use super::view::{size, W, WHITE};
 use super::*;
 use crate::clean::{survey, sweep, Kind, Survey, Swept};
-use crate::gfx::{mix, rect, rgb, Align, Font, Gfx, Rect};
+use crate::gfx::{rect, rgb, Align, Font, Gfx, Rect};
 use crate::sys::Date;
 
 const L: f32 = 24.0;
 const R: f32 = W - 24.0;
-const ITEMS: Rect = rect(16.0, 342.0, W - 32.0, 188.0);
-const ROW: f32 = 45.0;
-const REGULAR: Rect = rect(16.0, 538.0, W - 32.0, 49.0);
-const PAGING: Rect = rect(16.0, 595.0, W - 32.0, 49.0);
-const LINKS: Rect = rect(16.0, 652.0, (W - 40.0) / 2.0, 30.0);
+/// 정리한 결과를 알려 주는 말풍선
+const SAYS: Rect = rect(L + 64.0, 102.0, R - L - 64.0, 54.0);
+const ITEMS: Rect = rect(16.0, 172.0, W - 32.0, 212.0);
+const ROW: f32 = 50.0;
+const REGULAR: Rect = rect(16.0, 394.0, W - 32.0, 58.0);
+const PAGING: Rect = rect(16.0, 462.0, W - 32.0, 58.0);
+const LINKS: Rect = rect(16.0, 532.0, (W - 40.0) / 2.0, 34.0);
+/// 비운 결과를 크게 보여 주는 시간. 비울 것이 남아 있으면 그 뒤에 단추가 돌아온다.
+const PROUD: u64 = 10_000;
 /// 알아서 정리하는 간격(날)
 const EVERY: i64 = 7;
 
@@ -30,13 +34,19 @@ pub struct Clean {
     chosen: [bool; 4],
     /// 휴지통을 정말 비울지 다시 확인하는 중
     sure: bool,
-    /// 마지막으로 정리한 결과
-    said: Option<String>,
+    /// 방금 비운 용량과, 남긴 것이 있으면 그 까닭
+    said: Option<(u64, String)>,
 }
 
 impl Clean {
     pub fn chosen(&self, kind: Kind) -> bool {
         self.chosen[kind as usize]
+    }
+
+    /// 단추 자리에 크게 보여 줄 결과. 브라우저를 닫고 다시 정리할 수 있게, 비울 것이 남았으면 곧 물러난다.
+    fn result(&self) -> Option<u64> {
+        let fresh = self.weighed_at.is_some_and(|at| sys::awake_ms().saturating_sub(at) < PROUD);
+        self.said.as_ref().filter(|_| !self.sweeping && (fresh || self.sum() == 0)).map(|s| s.0)
     }
 
     /// 고른 것들의 용량
@@ -50,8 +60,8 @@ impl App {
     pub fn clean_area(&self, c: Ctl) -> Rect {
         let switch = |p: Rect, mid: f32| rect(p.x + p.w - 60.0, mid - 13.0, 44.0, 26.0);
         match c {
-            Ctl::Sweep => rect(R - 116.0, 286.0, 116.0, 42.0),
-            Ctl::Pick(k) => switch(ITEMS, ITEMS.y + 4.0 + ROW * (k as usize as f32 + 0.5)),
+            Ctl::Sweep => rect(R - 116.0, 106.0, 116.0, 42.0),
+            Ctl::Pick(k) => switch(ITEMS, ITEMS.y + 6.0 + ROW * (k as usize as f32 + 0.5)),
             Ctl::Tidy => switch(REGULAR, REGULAR.mid().1),
             Ctl::Startup => LINKS,
             Ctl::Storage => rect(LINKS.x + LINKS.w + 8.0, LINKS.y, LINKS.w, LINKS.h),
@@ -62,7 +72,7 @@ impl App {
     pub fn clean_enabled(&self, c: Ctl) -> bool {
         self.sheet == Sheet::Clean
             && match c {
-                Ctl::Sweep => !self.clean.sweeping && self.clean.sum() > 0,
+                Ctl::Sweep => !self.clean.sweeping && self.clean.result().is_none() && self.clean.sum() > 0,
                 Ctl::Pick(_) => !self.clean.sweeping,
                 _ => true,
             }
@@ -73,6 +83,7 @@ impl App {
         match c {
             Ctl::Pick(k) => {
                 self.clean.chosen[k as usize] ^= true;
+                self.clean.said = None; // 더 비울지 다시 고른다
                 self.animate();
             }
             Ctl::Tidy => {
@@ -142,17 +153,14 @@ impl App {
         self.clean.sweeping = false;
         self.clean.survey = Some(survey);
         self.clean.weighed_at = Some(sys::awake_ms());
-        let freed = match done.freed {
-            0 => "비운 것이 없어요".to_string(),
-            n => format!("{} 비웠어요", size(n)),
-        };
         // 브라우저가 켜져 있으면 캐시를 쥐고 있다
         let browser = kinds.contains(&Kind::Browser) && survey.of(Kind::Browser) > 0;
-        self.clean.said = Some(match done.busy {
-            0 => freed,
-            _ if browser => format!("{freed} · 브라우저를 닫으면 캐시도 비워요"),
-            n => format!("{freed} · 쓰는 중인 {n}개는 남겼어요"),
-        });
+        let left = match done.busy {
+            0 => String::new(),
+            _ if browser => "브라우저를 닫으면 캐시도 비울 수 있어요".into(),
+            n => format!("쓰는 중인 {n}개는 남겼어요"),
+        };
+        self.clean.said = Some((done.freed, left));
         // 하나만 정리했는데 날짜를 적으면, 알아서 정리할 때 나머지까지 함께 미뤄진다
         if Kind::SAFE.iter().all(|k| kinds.contains(k)) {
             self.s.tidied = Some(sys::today());
@@ -177,18 +185,27 @@ impl App {
 
     pub fn draw_clean(&self, g: &Gfx) {
         let (t, c) = (&self.theme, &self.clean);
-        let head = match (c.sweeping, &c.survey) {
-            (true, _) => "정리하는 중…".to_string(),
-            (_, None) => "살펴보는 중…".to_string(),
-            _ if c.sum() == 0 => "비울 것이 없어요".to_string(),
-            _ => format!("{} 비울 수 있어요", size(c.sum())),
-        };
-        g.text(&head, rect(L, 285.0, 220.0, 24.0), Font::Head, Align::Left, t.text);
-        if let Some((drive, free)) = sys::free_space() {
-            let left = format!("{drive} 드라이브에 {} 남았어요", size(free));
-            g.text(&left, rect(L, 309.0, 224.0, 20.0), Font::Small, Align::Left, t.sub);
+        let free = sys::free_space().map(|(drive, free)| format!("{drive} 드라이브에 {} 남았어요", size(free)));
+        let free = free.unwrap_or_default();
+        let done = c.result();
+        if let Some(freed) = done {
+            self.draw_host(g, SAYS, true);
+            let words =
+                if freed > 0 { format!("{} 비웠어요", size(freed)) } else { "비울 것이 없었어요".into() };
+            let inside = rect(SAYS.x + 14.0, SAYS.y + 3.0, SAYS.w - 28.0, 28.0);
+            g.text(&words, inside, Font::Result, Align::Left, t.blue_text);
+            g.text(&free, rect(inside.x, SAYS.y + 29.0, inside.w, 19.0), Font::Small, Align::Left, t.sub);
+        } else {
+            let head = match (c.sweeping, &c.survey) {
+                (true, _) => "정리하는 중…".to_string(),
+                (_, None) => "살펴보는 중…".to_string(),
+                _ if c.sum() == 0 => "비울 것이 없어요".to_string(),
+                _ => format!("{} 비울 수 있어요", size(c.sum())),
+            };
+            g.text(&head, rect(L, 105.0, 220.0, 24.0), Font::Head, Align::Left, t.text);
+            g.text(&free, rect(L, 129.0, 224.0, 20.0), Font::Small, Align::Left, t.sub);
+            self.draw_sweep(g);
         }
-        self.draw_sweep(g);
 
         g.fill(ITEMS, 18.0, t.panel);
         let all = c
@@ -202,7 +219,9 @@ impl App {
         ] {
             let a = self.area(Ctl::Pick(k));
             self.draw_item(g, a.mid().1, name, (about, t.sub));
-            let value = c.survey.map_or("…".into(), |s| if s.of(k) == 0 { "없음".into() } else { size(s.of(k)) });
+            // 방금 비웠으면 원래 없던 것과 다르게 적는다
+            let none = if done.is_some_and(|freed| freed > 0) && c.chosen(k) { "비움" } else { "없음" };
+            let value = c.survey.map_or("…".into(), |s| if s.of(k) == 0 { none.into() } else { size(s.of(k)) });
             let ink = if c.chosen(k) && c.survey.is_some_and(|s| s.of(k) > 0) { t.blue_text } else { t.sub };
             let w = g.width(&value, Font::Label);
             g.text(&value, rect(a.x - 12.0 - w, a.y, w + 2.0, a.h), Font::Label, Align::Left, ink);
@@ -231,7 +250,7 @@ impl App {
 
         for (c, name) in [(Ctl::Startup, "시작할 때 켜지는 앱"), (Ctl::Storage, "Windows 저장소 설정")] {
             let a = self.area(c);
-            g.fill(a, 10.0, if self.hover == Some(c) { t.chip_hot } else { t.chip });
+            g.fill(a, 11.0, if self.hover == Some(c) { t.chip_hot } else { t.chip });
             let (w, (x, y)) = (g.width(name, Font::Label), a.mid());
             g.text(name, rect(x - w / 2.0 - 5.0, a.y, w + 2.0, a.h), Font::Label, Align::Left, t.blue_text);
             chevron(g, (x + w / 2.0 + 4.0, y + 0.5), 1.0, t.blue_text);
@@ -239,10 +258,10 @@ impl App {
 
         let (foot, color) = match &c.said {
             _ if c.sure => ("휴지통에 든 것까지 지워요. 되돌릴 수 없어요", t.bad),
-            Some(words) if !c.sweeping => (words.as_str(), t.blue_text),
+            Some((_, left)) if !c.sweeping && !left.is_empty() => (left.as_str(), t.text),
             _ => ("쓰는 중인 파일은 건드리지 않아요", t.sub),
         };
-        g.text(foot, rect(0.0, 690.0, W, 20.0), Font::Small, Align::Center, color);
+        g.text(foot, rect(0.0, 582.0, W, 20.0), Font::Small, Align::Center, color);
     }
 
     /// 이름과, 그 아래의 작은 설명. `mid` 는 두 줄의 가운데 높이.
@@ -259,14 +278,9 @@ impl App {
             g.fill(a, 21.0, if self.clean.sweeping { t.chip } else { t.chip_off });
             return g.text(words, a, Font::Strong, Align::Center, ink);
         }
-        let shade = match (self.down == Some(Ctl::Sweep), self.hover == Some(Ctl::Sweep)) {
-            (true, _) => 0.18,
-            (_, true) => 0.08,
-            _ => 0.0,
-        };
         let (words, back) =
             if self.clean.sure { ("정말 비울까요?", rgb(0xD93A2B)) } else { ("정리하기", t.blue) };
-        g.fill(a, 21.0, mix(back, rgb(0x0B2E73), shade));
+        self.draw_button(g, Ctl::Sweep, back);
         g.text(words, a, Font::Strong, Align::Center, WHITE);
     }
 }

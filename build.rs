@@ -36,6 +36,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets");
     println!("cargo:rerun-if-changed=build.rs");
     // 1번은 실행 파일 아이콘이자 켜졌을 때 트레이 아이콘, 2번은 꺼졌을 때 트레이 아이콘
+    // 이름을 바꾸면 이미 내보낸 지우는 프로그램이 새 버전을 알아보지 못한다(src/remove.rs 의 PRODUCT)
     pack("AutoBoost", "자동 부스트", &["assets/on.ico", "assets/off.ico"]);
     pack("AutoBoost-Uninstall", "자동 부스트 지우기", &["assets/off.ico"]);
 }

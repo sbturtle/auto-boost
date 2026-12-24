@@ -1,4 +1,4 @@
-자동 부스트(AutoBoost.exe)에 들어 있는 다른 사람의 저작물과 라이선스입니다.
+비오리(AutoBoost.exe)에 들어 있는 다른 사람의 저작물과 라이선스입니다.
 
 1. Pretendard 글꼴 (SIL Open Font License 1.1)
    화면에 쓰는 글자만 남기고 이름을 AutoBoost Sans 로 바꿨습니다. 전문: assets/Pretendard-LICENSE.txt
