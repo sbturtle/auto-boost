@@ -8,7 +8,6 @@
 
 use crate::{hooks, sys, win};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,9 +18,8 @@ use windows::Win32::Storage::FileSystem::{
 
 /// 임시 파일을 이만큼 쓰지 않았으면 지워도 된다고 본다
 const OLD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// 지우기로 한 폴더를 옮겨 두는 우리 폴더. 여기 있는 것은 모두 우리가 옮긴 것이라, 지우다 말고 꺼졌으면 다음에 마저 지운다.
-const YARD: &str = r"AutoBoost\trash";
-/// 지워도 되는지 마지막으로 보는 동안의 이름. 보다 말고 꺼졌으면 다음에 여느 묶음처럼 다시 살펴본다.
+/// 지우기 전에 바꿔 두는 폴더 이름. 지우다 말고 꺼지면 임시 폴더에 이 이름으로 남아, 다른 임시 파일과 똑같이 오래되면 지워진다.
+/// 이름만 보고 우리 것으로 여겨 바로 지우지는 않는다. 사용자가 만든 폴더일 수도 있다.
 const ASIDE: &str = "AutoBoost.aside.";
 /// 바깥 폴더 하나에 작업 폴더를 계속 만드는 도구와, 작업 폴더가 있는 깊이. 바깥은 늘 쓰는 중이라 안쪽을 따로 본다.
 const NESTS: [(&str, u32); 1] = [("claude", 2)];
@@ -177,13 +175,6 @@ fn browser_units(home: &Path) -> Vec<PathBuf> {
     chromium.chain(firefox).filter(|p| p.is_dir() && straight(home, p)).collect()
 }
 
-/// 지우다 만 것들
-fn leftovers(home: &Path) -> Vec<PathBuf> {
-    let yard = home.join(YARD);
-    let folders = entries(&yard).filter(|e| straight(home, &yard) && e.file_type().is_ok_and(|t| t.is_dir()));
-    folders.map(|e| e.path()).collect()
-}
-
 /// 얼마나 비울 수 있는지 잰다. `quiet` 이면 다른 일을 방해하지 않게 천천히 잰다.
 pub fn survey(quiet: bool) -> Survey {
     let hands = if quiet { 1 } else { 4 };
@@ -198,10 +189,8 @@ pub fn survey(quiet: bool) -> Survey {
     let shown = fs::canonicalize(std::env::temp_dir()).unwrap_or_default();
     let same = straight(&home, &temp) && fs::canonicalize(&temp).is_ok_and(|t| t == shown);
     s.temp = if same { sum(&units, false) } else { weigh(&shown).map_or(0, |u| u.size) };
-    let left: u64 = sum(&weigh_all(&leftovers(&home), hands), false);
-    s.temp += left;
     s.sizes = [
-        sum(&units, true) + left,
+        sum(&units, true),
         sum(&weigh_all(&report_units(&home), hands), true),
         sum(&weigh_all(&browser_units(&home), hands), false),
         hooks::bin().unwrap_or_else(win::bin_size),
@@ -216,13 +205,10 @@ pub fn sweep(kinds: &[Kind], quiet: bool) -> Swept {
     }
     let Some(home) = home() else { return Swept::default() };
     let (now, hands) = (SystemTime::now(), if quiet { 1 } else { 4 });
-    let first = Swept { freed: finish(&home), busy: 0 };
-    let done = kinds.iter().fold(first, |done, kind| {
+    kinds.iter().fold(Swept::default(), |done, kind| {
         let more = clear(&home, *kind, now, hands);
         Swept { freed: done.freed + more.freed, busy: done.busy + more.busy }
-    });
-    fold_up(&home);
-    done
+    })
 }
 
 fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize) -> Swept {
@@ -238,10 +224,9 @@ fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize) -> Swept {
             return done;
         }
     };
-    let cache = kind == Kind::Browser;
-    let fit = |used| cache || stale(used, now);
+    let fit = |used| kind == Kind::Browser || stale(used, now);
     for u in weigh_all(&units, hands).iter().filter(|u| fit(u.used)) {
-        match remove(home, &u.path, cache, &fit) {
+        match remove(home, &u.path, &fit) {
             Some(freed) => done.freed += freed,
             None => done.busy += 1,
         }
@@ -249,74 +234,41 @@ fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize) -> Swept {
     done
 }
 
-/// 지난번에 지우다 만 것을 마저 지우고 비운 용량을 돌려준다
-fn finish(home: &Path) -> u64 {
-    let freed = leftovers(home).iter().filter_map(|p| Some(erase(p, road(home, p)?))).sum();
-    fold_up(home);
-    freed
-}
-
-/// 다 지웠으면 우리 폴더도 치운다. 남은 것이 있으면 지워지지 않는다.
-fn fold_up(home: &Path) {
-    let yard = home.join(YARD);
-    if straight(home, &yard) {
-        let _ = fs::remove_dir(yard);
-    }
-}
-
-/// 앱을 삭제할 때, 지우다 만 것이 있으면 마저 지운다
-pub fn forget() {
-    if let Some(home) = home() {
-        finish(&home);
-    }
-}
-
 /// 묶음 하나를 지우고 비운 용량을 돌려준다. 쓰는 중이거나, 마지막으로 쓴 때가 이제 `fit` 에 맞지 않으면 그대로 두고 None.
 /// 다른 묶음을 재는 동안 누가 썼을 수 있어서 모두 처음부터 다시 본다.
-/// `cache` 이면 언제든 다시 받아 올 수 있는 것이라, 쓰는 중이 아니기만 하면 지운다.
-fn remove(home: &Path, path: &Path, cache: bool, fit: &dyn Fn(SystemTime) -> bool) -> Option<u64> {
+fn remove(home: &Path, path: &Path, fit: &dyn Fn(SystemTime) -> bool) -> Option<u64> {
     let _road = road(home, path)?;
-    let m = fs::symlink_metadata(path).ok()?;
-    if m.is_file() {
-        let held = hold(path)?;
-        let same = held.metadata().is_ok_and(|n| n.modified().ok() == m.modified().ok() && n.len() == m.len());
-        return (fit(used(&m)) && same && fs::remove_file(path).is_ok()).then_some(m.len());
-    }
-    let first = Look::at(path)?;
-    if !m.is_dir() || !fit(first.used) {
+    if !real(path) || !idle(path).is_some_and(fit) {
         return None;
     }
-    let yard = home.join(YARD);
-    fs::create_dir_all(&yard).ok()?;
-    let fence = road(home, &yard.join("0"))?;
-    // 안의 파일을 누가 열어 두었으면 폴더를 옮길 수 없고, 옮기고 나면 남이 찾아 들어올 수 없다.
-    // 그러니 옮긴 뒤에 한 번 더 보면, 옮기기 바로 전에 쓴 것까지 알 수 있다.
-    // 보다 말고 꺼지면 캐시는 우리 폴더에 남아 다음에 지워지고, 나머지는 원래 있던 곳 옆에 남아 여느 묶음처럼 다시 살펴본다.
-    let aside = if cache { free(&yard, "") } else { free(path.parent()?, ASIDE) };
-    fs::rename(path, &aside).ok()?;
-    if !Look::at(&aside).is_some_and(|l| cache || l.before.finish() == first.after.finish()) {
-        let _ = fs::rename(&aside, path);
-        return None;
-    }
-    let trash = if cache { None } else { Some(free(&yard, "")).filter(|t| fs::rename(&aside, t).is_ok()) };
-    Some(erase(&trash.unwrap_or(aside), fence))
-}
-
-/// 가는 길을 쥔 채로 폴더를 지우고 비운 용량을 돌려준다
-fn erase(path: &Path, _road: Vec<File>) -> u64 {
-    let size = || weigh(path).map_or(0, |u| u.size);
-    let all = size();
-    match fs::remove_dir_all(path) {
-        Ok(()) => all,
-        Err(_) => all.saturating_sub(size()),
-    }
-}
-
-/// `folder` 안에서 `mark` 로 시작하는, 아직 없는 이름
-fn free(folder: &Path, mark: &str) -> PathBuf {
+    let temp = trash_can(home);
+    // 임시 폴더에 있던 것은 그 옆에, 다른 곳에 있던 것은 임시 폴더에 둔다
+    let place = if path.starts_with(&temp) { path.parent()? } else { &temp };
     let id = std::process::id();
-    let mut all = (0u32..).map(|i| folder.join(format!("{mark}{id}.{i}")));
-    all.find(|p| fs::symlink_metadata(p).is_err()).unwrap_or_default()
+    let mut names = (0u32..).map(|i| place.join(format!("{ASIDE}{id}.{i}")));
+    let aside = names.find(|p| fs::symlink_metadata(p).is_err())?;
+    let _place = road(home, &aside)?;
+    // 폴더는 안의 파일을 누가 열어 두었으면 옮길 수 없고, 무엇이든 옮기고 나면 남이 찾아 들어올 수 없다.
+    // 그러니 옮긴 뒤에 한 번 더 보면, 옮기기 바로 전에 쓴 것까지 알 수 있다.
+    fs::rename(path, &aside).ok()?;
+    let back = || {
+        let _ = fs::rename(&aside, path);
+        None
+    };
+    if !idle(&aside).is_some_and(fit) {
+        return back();
+    }
+    let size = || weigh(&aside).map_or(0, |u| u.size);
+    let all = size();
+    let folder = fs::symlink_metadata(&aside).is_ok_and(|m| m.is_dir());
+    if (if folder { fs::remove_dir_all(&aside) } else { fs::remove_file(&aside) }).is_ok() {
+        return Some(all);
+    }
+    // 하나도 지우지 못했으면 돌려놓고, 지우다 말았으면 지운 만큼만 센다
+    match all.saturating_sub(size()) {
+        0 => back(),
+        freed => Some(freed),
+    }
 }
 
 /// `home` 에서 `path` 까지 가는 길의 폴더를 바깥쪽부터 쥔다. 바로 가기 폴더가 있으면 None.
@@ -331,50 +283,27 @@ fn road(home: &Path, path: &Path) -> Option<Vec<File>> {
     folders.into_iter().map(|p| how.open(p).ok().filter(real)).collect()
 }
 
-/// 폴더에 든 것을 하나하나 살펴본 것
-struct Look {
-    /// 가장 나중에 쓴 때
-    used: SystemTime,
-    /// 이름, 용량, 쓴 때를 모두 한 수로 줄인 것. 쥐어 보기 전과 후를 따로 적는다.
-    /// 우리가 쥐어 볼 때 백신이 읽을 수 있어서, 앞서 본 것의 `after` 와 다음에 본 것의 `before` 를 견주어야 그 사이에 남이 쓴 것만 안다.
-    before: DefaultHasher,
-    after: DefaultHasher,
-}
-
-impl Look {
-    /// 하나라도 쓰는 중이거나 볼 수 없으면 None
-    fn at(path: &Path) -> Option<Look> {
-        let new = DefaultHasher::new;
-        let mut look = Look { used: SystemTime::UNIX_EPOCH, before: new(), after: new() };
-        look.add(path)?;
-        Some(look)
+/// 안에 든 것 가운데 가장 나중에 쓴 때. 하나라도 쓰는 중이거나 볼 수 없으면 None.
+/// 파일은 쥔 채로 보므로, 보는 사이에 남이 쓴 것을 놓치지 않는다.
+fn idle(path: &Path) -> Option<SystemTime> {
+    let m = fs::symlink_metadata(path).ok()?;
+    if m.is_file() {
+        return hold(path, &m)?.metadata().ok().map(|m| used(&m));
     }
-
-    fn add(&mut self, path: &Path) -> Option<()> {
-        let before = fs::symlink_metadata(path).ok()?;
-        let after = if before.is_file() { hold(path)?.metadata().ok()? } else { before.clone() };
-        for (m, sum) in [(&before, &mut self.before), (&after, &mut self.after)] {
-            (m.len(), m.created().ok(), m.modified().ok(), used(m)).hash(sum);
+    let mut last = used(&m);
+    if m.is_dir() {
+        for e in fs::read_dir(path).ok()? {
+            last = last.max(idle(&e.ok()?.path())?);
         }
-        // 쥐는 사이에 고친 것도 쓴 것으로 친다
-        self.used = self.used.max(used(&before)).max(after.modified().ok()?);
-        if before.is_dir() {
-            for e in fs::read_dir(path).ok()? {
-                let e = e.ok()?;
-                e.file_name().hash(&mut self.before);
-                e.file_name().hash(&mut self.after);
-                self.add(&e.path())?;
-            }
-        }
-        Some(())
     }
+    Some(last)
 }
 
 /// 아무도 쓰지 않는 파일이면 연다. 쥐고 있는 동안에는 지우는 것 말고는 남이 열 수 없다.
 /// 켜져 있는 프로그램의 파일은 쥐고 있는 쪽이 없어도, 쓰기로 열면 거절당한다.
-fn hold(path: &Path) -> Option<File> {
+fn hold(path: &Path, m: &Metadata) -> Option<File> {
     let mut how = OpenOptions::new();
-    if fs::symlink_metadata(path).ok()?.permissions().readonly() {
+    if m.permissions().readonly() {
         // 읽기 전용은 쓰기로 열 수 없어서 알 수 없다. 켜져 있을지 모르는 프로그램이면 남긴다.
         let end = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if ["exe", "dll", "node", "pyd"].contains(&end.as_str()) {
@@ -592,21 +521,33 @@ mod tests {
             age(&temp.join("folder"), 8);
             // 살펴볼 때는 오래된 것이었는데, 옮기기 바로 전에 누가 읽거나 쓴다
             let fit = |used| {
-                let good = stale(used, SystemTime::now());
-                change(&old);
-                good
+                if old.exists() {
+                    change(&old);
+                }
+                stale(used, SystemTime::now())
             };
-            assert_eq!(remove(&r.0, &temp.join("folder"), false, &fit), None);
+            assert_eq!(remove(&r.0, &temp.join("folder"), &fit), None);
             assert!(old.exists());
             assert_eq!(r.left(), ["folder"]); // 이름도 처음대로 돌려놓는다
         }
         assert!(temp.join("folder/deep/new").exists());
-        // 재는 동안에 읽은 것
-        let one = r.put("one", 4);
-        age(&one, 8);
-        read(&one);
-        assert_eq!(remove(&r.0, &one, false, &|used| stale(used, SystemTime::now())), None);
-        assert!(one.exists());
+        // 파일 하나를 살펴본 뒤에 누가 읽거나, 지우고 같은 이름으로 새로 만든다
+        for new in [false, true] {
+            let one = r.put("one", 4);
+            age(&one, 8);
+            let fit = |used| {
+                if one.exists() && new {
+                    fs::remove_file(&one).unwrap();
+                    fs::write(&one, "새로 쓴 것").unwrap();
+                } else if one.exists() {
+                    read(&one);
+                }
+                stale(used, SystemTime::now())
+            };
+            assert_eq!(remove(&r.0, &one, &fit), None);
+            assert_eq!(fs::read(&one).unwrap().len() > 4, new);
+        }
+        assert_eq!(r.left(), ["folder", "one"]);
     }
 
     #[test]
@@ -620,7 +561,7 @@ mod tests {
             assert!(fs::rename(&proj, &away).is_err());
             true
         };
-        assert_eq!(remove(&r.0, &proj.join("work"), false, &fit), Some(4));
+        assert_eq!(remove(&r.0, &proj.join("work"), &fit), Some(4));
         assert!(tried.get() && !old.exists());
         // 재고 나서 이미 바꿔치기했으면 들어가지 않는다
         let real = r.0.join("real");
@@ -629,14 +570,30 @@ mod tests {
         fs::rename(&proj, &away).unwrap();
         point(&proj, &real);
         for p in ["work", r"work\keep"] {
-            assert_eq!(remove(&r.0, &proj.join(p), false, &|_| true), None, "{p}");
+            assert_eq!(remove(&r.0, &proj.join(p), &|_| true), None, "{p}");
         }
         assert!(real.join("work/keep").exists());
     }
 
     #[test]
-    fn 우리가_옮긴_것만_마저_지운다() {
-        let r = Room::new("yard");
+    fn 옮긴_뒤에도_쓰고_있으면_늘_돌려놓는다() {
+        let r = Room::new("grow");
+        let log = r.put("log", 4);
+        let writer = std::cell::RefCell::new(None);
+        // 살펴본 뒤에, 옮기거나 지워도 된다고 하고 열어서 계속 쓴다
+        let fit = |_| {
+            let mut file = OpenOptions::new().append(true).share_mode(7).open(&log).unwrap();
+            std::io::Write::write_all(&mut file, b"more").unwrap();
+            *writer.borrow_mut() = Some(file);
+            true
+        };
+        assert_eq!(remove(&r.0, &log, &fit), None);
+        assert_eq!((r.left(), fs::read(&log).unwrap().len()), (vec!["log".to_string()], 8));
+    }
+
+    #[test]
+    fn 이름이_비슷해도_따로_대하지_않는다() {
+        let r = Room::new("name");
         let put = |name: &str| {
             let p = r.0.join(name);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -644,29 +601,41 @@ mod tests {
             p
         };
         let chrome = r"Google\Chrome\User Data\Default";
-        let named = ["trash.backup", "trash.1.0", "aside.1.0"].map(|n| put(&format!(r"{chrome}\AutoBoost.{n}\x")));
-        let (cache, fox) = (put(&format!(r"{chrome}\Cache\x")), put(r"Mozilla\Firefox\Profiles\a\cache2\x"));
-        // 옮긴 뒤에 꺼졌다
-        let (left, other) = (put(r"AutoBoost\trash\1.0\deep\x"), put(r"AutoBoost\trash\note.txt"));
-        assert_eq!(finish(&r.0), 2);
-        assert!(!left.exists() && other.exists());
-        assert_eq!(clear(&r.0, Kind::Browser, SystemTime::now(), 2), Swept { freed: 4, busy: 0 });
-        assert!(!cache.exists() && !fox.exists() && named.iter().all(|p| p.exists()));
-        fs::remove_file(other).unwrap();
-        assert_eq!(finish(&r.0), 0);
-        assert!(!r.0.join(YARD).exists());
-        // 우리 폴더가 바깥을 가리키면 아무것도 지우지 않는다
-        let (keep, more) = (put(r"real\1.0\keep"), put(r"real\trash\1.0\keep"));
-        fs::remove_dir(r.0.join("AutoBoost")).unwrap();
-        point(&r.0.join("AutoBoost"), &r.0.join("real"));
-        assert!(leftovers(&r.0).is_empty() && finish(&r.0) == 0 && more.exists());
-        fs::remove_dir(r.0.join("AutoBoost")).unwrap();
-        point(&r.0.join(YARD), &r.0.join("real"));
-        assert_eq!(finish(&r.0), 0);
-        put(&format!(r"{chrome}\Cache\x"));
-        assert_eq!(clear(&r.0, Kind::Browser, SystemTime::now(), 1), Swept { freed: 0, busy: 1 });
-        assert!(keep.exists() && cache.exists());
-        fs::remove_dir(r.0.join(YARD)).unwrap();
+        let theirs = [
+            put(&format!(r"{chrome}\AutoBoost.aside.1.0\x")),
+            put(r"AutoBoost\trash\backup\x"),
+            put(r"Temp\AutoBoost.aside.1.0\x"),
+        ];
+        let caches = [put(&format!(r"{chrome}\Cache\x")), put(r"Mozilla\Firefox\Profiles\a\cache2\x")];
+        let now = SystemTime::now();
+        assert_eq!(clear(&r.0, Kind::Browser, now, 2), Swept { freed: 4, busy: 0 });
+        assert_eq!(clear(&r.0, Kind::Temp, now, 2), Swept::default());
+        assert!(theirs.iter().all(|p| p.exists()) && !caches.iter().any(|p| p.exists()));
+        // 지우다 말고 꺼져서 남은 것도 오래되면 지운다
+        assert_eq!(r.sweep(8), (2, 0));
+        assert!(r.left().is_empty() && theirs[0].exists() && theirs[1].exists());
+    }
+
+    #[test]
+    fn 쓰는_중인_캐시는_제자리에_남긴다() {
+        let r = Room::new("cache");
+        let cache = r.0.join(r"Google\Chrome\User Data\Default\Cache\in\x");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(&cache, "12").unwrap();
+        let clear = || clear(&r.0, Kind::Browser, SystemTime::now(), 1);
+        let held = fs::File::open(&cache).unwrap();
+        assert_eq!(clear(), Swept { freed: 0, busy: 1 });
+        drop(held);
+        // 임시 폴더가 바깥을 가리키면 그리로 옮기지 않는다
+        fs::remove_dir(r.0.join("Temp")).unwrap();
+        fs::create_dir(r.0.join("real")).unwrap();
+        point(&r.0.join("Temp"), &r.0.join("real"));
+        assert_eq!(clear(), Swept { freed: 0, busy: 1 });
+        assert!(cache.exists() && r.0.join("real").read_dir().unwrap().next().is_none());
+        fs::remove_dir(r.0.join("Temp")).unwrap();
+        fs::create_dir(r.0.join("Temp")).unwrap();
+        assert_eq!(clear(), Swept { freed: 2, busy: 0 });
+        assert!(!cache.exists() && r.left().is_empty());
     }
 
     #[test]

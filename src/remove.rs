@@ -3,7 +3,7 @@
 
 pub mod window;
 
-use crate::{clean, hooks, picture, process, record, settings, sys, ui, update, win};
+use crate::{hooks, picture, process, record, settings, sys, ui, update, win};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -74,7 +74,6 @@ pub fn remove(programs: &[PathBuf]) -> bool {
         sys::forget_startup();
     }
     record::files().iter().chain(&setting_files()).for_each(|f| wipe(f));
-    clean::forget();
     // 비어 있을 때만 지워진다. 우리가 만들지 않은 파일이 있으면 그대로 둔다.
     for folder in [record::folder(), settings::path().and_then(|p| Some(p.parent()?.to_path_buf()))] {
         let _ = folder.map(fs::remove_dir);

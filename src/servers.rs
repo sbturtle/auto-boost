@@ -209,23 +209,29 @@ fn project(path: &str) -> Option<String> {
     })
 }
 
+/// 뒤에 파일이 이어질 수 있는 실행기 옵션. 여기 없는 옵션이 나오면 그 뒤는 무엇인지 알 수 없는 것으로 본다.
+const FLAGS: [&str; 10] =
+    ["-jar", "-server", "-ea", "-u", "-B", "-A", "--watch", "--hot", "--inspect", "--no-warnings"];
 /// 값을 다음 낱말로 따로 받는 실행기 옵션
-const VALUED: [&str; 6] = ["-r", "--require", "--import", "-cp", "-classpath", "--class-path"];
+const VALUED: [&str; 5] = ["--require", "--import", "-cp", "-classpath", "--class-path"];
 
-/// 실행기에 맨 먼저 적은 것이 정말 있는 파일이면 그것이 서버의 파일이다.
-/// 그 뒤는 서버에 넘긴 값이라 비밀번호일 수 있으므로, 파일 이름처럼 보여도 쓰지 않는다.
-fn script<'a>(words: &'a [String], exists: &dyn Fn(&str) -> bool) -> Option<&'a str> {
-    let mut args = words.iter().skip(1).map(String::as_str);
-    while let Some(w) = args.next() {
+/// 실행기에 맨 먼저 적은 것이 정말 있는 파일의 전체 경로면 그것이 서버의 파일이다.
+/// 나머지는 서버에 넘긴 값이라 비밀번호일 수 있으므로, 파일 이름처럼 보여도 쓰지 않는다.
+fn script<'a>(words: &'a [String], exists: &dyn Fn(&Path) -> bool) -> Option<&'a str> {
+    let mut args = words.iter().map(String::as_str).peekable();
+    let runner = Path::new(args.next()?).file_stem()?.to_string_lossy().to_lowercase();
+    if ["deno", "bun", "dotnet"].contains(&runner.as_str()) {
+        args.next_if(|w| ["run", "serve", "exec"].contains(w));
+    }
+    loop {
+        let w = args.next()?;
         if VALUED.contains(&w) {
-            args.next();
-        } else if w.starts_with("-m") || w.starts_with("--eval") || ["-c", "-e"].contains(&w) {
-            return None; // 파일 없이 켠 것
-        } else if !w.starts_with('-') {
-            return exists(w).then_some(w);
+            args.next()?;
+        } else if !(FLAGS.contains(&w) || w.starts_with("-X") || w.starts_with('-') && w.contains('=')) {
+            let path = Path::new(w);
+            return (path.is_absolute() && exists(path)).then_some(w);
         }
     }
-    None
 }
 
 /// 무슨 프로젝트의 서버인지. 일하는 폴더를 먼저 보고, 알 수 없으면 켤 때 쓴 명령에서 찾는다.
@@ -241,11 +247,7 @@ fn title(
         return project(f);
     }
     let words = words(&command.replace('/', "\\"));
-    let there = |w: &str| {
-        let path = Path::new(folder.unwrap_or_default()).join(w);
-        path.is_absolute() && exists(&path)
-    };
-    let file = script(&words, &there)?;
+    let file = script(&words, exists)?;
     if let Some((up, _)) = file.split_once(r"\node_modules\").filter(|w| own(w.0)) {
         return project(up);
     }
@@ -532,29 +534,43 @@ mod tests {
         let tool = r"node C:\Users\me\AppData\Roaming\npm\node_modules\@team\proxy\dist\cli.js start";
         assert_eq!(of(None, tool).as_deref(), Some("proxy"));
         assert_eq!(of(None, &tool.replace(r"@team\", "")).as_deref(), Some("proxy"));
-        // 알 수 없을 때 명령을 대신 보이지 않는다
-        let home = Some(r"C:\Users\me");
-        let module = "-m http.server --password index.js";
-        for hidden in [
-            "--token=secret",
-            "--token=x.js",
-            "--token secret.js",
-            r"--key=C:\node_modules\x",
-            module,
-            &module.replace("-m ", "-m"),
-            r"-m http.server --password C:\node_modules\x\y.js",
-            "-cp lib com.shop.Main --password index.js",
-            "-e 1 index.js",
-            "start index.js",
+        // 실행기에 맨 먼저 적은 파일만 본다
+        for shown in [
+            r"node --watch C:\work\serve.js --password C:\work\x.js",
+            r"node --require dotenv/config --port=80 C:\work\serve.js",
+            r"java -Xmx1g -cp C:\lib\a.jar -Dkey=1 -jar C:\work\serve.js",
+            r#""C:\Program Files\deno\deno.exe" run --allow-net=:80 C:\work\serve.js"#,
+            "bun C:/work/serve.js",
         ] {
-            assert_eq!(of(home, &format!("node {hidden}")), None, "{hidden}");
-            assert_eq!(of(None, &format!("node {hidden}")), None, "{hidden}");
+            assert_eq!(of(Some(r"C:\Users\me"), shown).as_deref(), Some("serve.js"), "{shown}");
         }
-        for shown in ["serve.js --password index.js", "--watch serve.js", "-r dotenv/config serve.js"] {
-            assert_eq!(of(home, &format!("node {shown}")).as_deref(), Some("serve.js"), "{shown}");
+        // 알 수 없을 때 명령을 대신 보이지 않는다
+        for hidden in [
+            "node --token=secret",
+            "node --token=x.js",
+            "node --token x.js",
+            r"node --token C:\x.js",
+            r"node --key=C:\node_modules\x.js",
+            r"node C:\work\secret.js",
+            "node serve.js",
+            r"node start C:\work\x.js",
+            r"node -e 1 C:\work\x.js",
+            r"node - C:\work\x.js",
+            r"python - x.js",
+            r"python -m http.server --password x.js",
+            r"python -Imhttp.server C:\node_modules\x\y.js",
+            r"python run C:\work\x.js",
+            r"java -cp lib com.shop.Main C:\work\x.js",
+            r"deno run - C:\work\x.js",
+            r"dotnet run --password C:\work\x.js",
+            "node",
+            "",
+        ] {
+            for folder in [None, Some(r"C:\Users\me")] {
+                assert_eq!(of(folder, hidden), None, "{hidden}");
+            }
         }
-        assert_eq!(of(None, "node serve.js"), None); // 어느 폴더의 파일인지 모른다
-                                                     // 이름이 비슷할 뿐인 폴더는 Windows 폴더가 아니다
+        // 이름이 비슷할 뿐인 폴더는 Windows 폴더가 아니다
         assert_eq!(of(Some(r"C:\Windows-tools"), "").as_deref(), Some("Windows-tools"));
     }
 
