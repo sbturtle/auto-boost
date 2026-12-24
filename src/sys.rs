@@ -3,7 +3,7 @@
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, MoveFileExW, MOVE_FILE_FLAGS};
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -103,6 +103,12 @@ pub fn free_space() -> Option<(char, u64)> {
     let mut free = 0;
     unsafe { GetDiskFreeSpaceExW(&HSTRING::from(format!(r"{drive}:\")), Some(&mut free), None, None) }.ok()?;
     Some((drive, crate::hooks::free_space().unwrap_or(free)))
+}
+
+/// 이름을 바꾼다. `fs::rename` 과 달리 `to` 에 이미 무엇이 있으면 덮어쓰지 않고 false.
+pub fn rename_new(from: &Path, to: &Path) -> bool {
+    let (from, to) = (HSTRING::from(from.as_os_str()), HSTRING::from(to.as_os_str()));
+    unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }.is_ok()
 }
 
 /// 이 PC 에 달린 드라이브의 경로인지. 네트워크에 있는 파일은 있는지 물어보는 것만으로 다른 PC 에 접속한다.

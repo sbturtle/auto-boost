@@ -18,7 +18,7 @@ use windows::Win32::Storage::FileSystem::{
 
 /// 임시 파일을 이만큼 쓰지 않았으면 지워도 된다고 본다
 const OLD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// 지우기 전에 바꿔 두는 폴더 이름. 지우다 말고 꺼지면 임시 폴더에 이 이름으로 남아, 다른 임시 파일과 똑같이 오래되면 지워진다.
+/// 지우기 전에 바꿔 두는 이름. 지우다 말고 꺼지면 임시 폴더에 이 이름으로 남아, 다른 임시 파일과 똑같이 오래되면 지워진다.
 /// 이름만 보고 우리 것으로 여겨 바로 지우지는 않는다. 사용자가 만든 폴더일 수도 있다.
 const ASIDE: &str = "AutoBoost.aside.";
 /// 바깥 폴더 하나에 작업 폴더를 계속 만드는 도구와, 작업 폴더가 있는 깊이. 바깥은 늘 쓰는 중이라 안쪽을 따로 본다.
@@ -247,12 +247,16 @@ fn remove(home: &Path, path: &Path, fit: &dyn Fn(SystemTime) -> bool) -> Option<
     let id = std::process::id();
     let mut names = (0u32..).map(|i| place.join(format!("{ASIDE}{id}.{i}")));
     let aside = names.find(|p| fs::symlink_metadata(p).is_err())?;
+    let _ = fs::create_dir(&temp); // 임시 폴더를 다른 곳으로 바꾼 PC 에는 없을 수 있다
     let _place = road(home, &aside)?;
     // 폴더는 안의 파일을 누가 열어 두었으면 옮길 수 없고, 무엇이든 옮기고 나면 남이 찾아 들어올 수 없다.
     // 그러니 옮긴 뒤에 한 번 더 보면, 옮기기 바로 전에 쓴 것까지 알 수 있다.
-    fs::rename(path, &aside).ok()?;
+    if !sys::rename_new(path, &aside) {
+        return None;
+    }
+    // 그사이 누가 같은 이름으로 새로 만들었으면 덮어쓰지 않는다. 그때는 옮긴 것도 임시 폴더에 그대로 남는다.
     let back = || {
-        let _ = fs::rename(&aside, path);
+        sys::rename_new(&aside, path);
         None
     };
     if !idle(&aside).is_some_and(fit) {
@@ -592,6 +596,31 @@ mod tests {
     }
 
     #[test]
+    fn 돌려놓을_때_새로_생긴_것을_덮어쓰지_않는다() {
+        for folder in [false, true] {
+            let r = Room::new(if folder { "over-folder" } else { "over-file" });
+            r.put(if folder { "x/old" } else { "x" }, 4);
+            let path = r.0.join("Temp").join("x");
+            // 옮긴 사이에 같은 이름으로 새로 만든다
+            let fit = |_| {
+                let moved = !path.exists();
+                if moved && folder {
+                    fs::create_dir(&path).unwrap();
+                } else if moved {
+                    fs::write(&path, "새것").unwrap();
+                }
+                !moved
+            };
+            assert_eq!(remove(&r.0, &path, &fit), None);
+            let left = r.left();
+            assert!(left.len() == 2 && left[0].starts_with(ASIDE) && left[1] == "x", "{left:?}");
+            let old = r.0.join("Temp").join(&left[0]);
+            assert_eq!(fs::read(if folder { old.join("old") } else { old }).unwrap(), [7; 4]);
+            assert!(if folder { !path.join("old").exists() } else { fs::read(&path).unwrap() == "새것".as_bytes() });
+        }
+    }
+
+    #[test]
     fn 이름이_비슷해도_따로_대하지_않는다() {
         let r = Room::new("name");
         let put = |name: &str| {
@@ -632,8 +661,8 @@ mod tests {
         point(&r.0.join("Temp"), &r.0.join("real"));
         assert_eq!(clear(), Swept { freed: 0, busy: 1 });
         assert!(cache.exists() && r.0.join("real").read_dir().unwrap().next().is_none());
+        // 임시 폴더가 없으면 만들어서 쓴다
         fs::remove_dir(r.0.join("Temp")).unwrap();
-        fs::create_dir(r.0.join("Temp")).unwrap();
         assert_eq!(clear(), Swept { freed: 2, busy: 0 });
         assert!(!cache.exists() && r.left().is_empty());
     }

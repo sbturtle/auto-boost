@@ -209,25 +209,49 @@ fn project(path: &str) -> Option<String> {
     })
 }
 
-/// 뒤에 파일이 이어질 수 있는 실행기 옵션. 여기 없는 옵션이 나오면 그 뒤는 무엇인지 알 수 없는 것으로 본다.
-const FLAGS: [&str; 10] =
-    ["-jar", "-server", "-ea", "-u", "-B", "-A", "--watch", "--hot", "--inspect", "--no-warnings"];
-/// 값을 다음 낱말로 따로 받는 실행기 옵션
-const VALUED: [&str; 5] = ["--require", "--import", "-cp", "-classpath", "--class-path"];
+/// 실행기에 적는 것 가운데 뒤에 서버의 파일이 이어질 수 있다고 아는 것
+struct Runner {
+    names: &'static str,
+    /// 맨 앞에 한 번만 오는 명령
+    first: &'static str,
+    /// 옵션. `*` 로 끝나면 그 뒤에 무엇이 붙어도 된다.
+    flags: &'static str,
+    /// 값을 다음 낱말로 따로 받는 옵션
+    valued: &'static str,
+}
+
+const RUNNERS: [Runner; 8] = [
+    Runner {
+        names: "node",
+        first: "",
+        flags: "--watch --inspect --inspect=* --no-warnings --enable-source-maps --max-old-space-size=* --env-file=*",
+        valued: "-r --require --import",
+    },
+    Runner { names: "bun", first: "run", flags: "--watch --hot", valued: "" },
+    Runner { names: "deno", first: "run serve", flags: "-A --watch --allow-*", valued: "" },
+    Runner { names: "java javaw", first: "", flags: "-jar -server -ea -X* -D*", valued: "-cp -classpath --class-path" },
+    Runner { names: "python python3 pythonw py", first: "", flags: "-u -B -E -s -3*", valued: "-X -W" },
+    Runner { names: "dotnet", first: "exec", flags: "", valued: "" },
+    Runner { names: "php", first: "", flags: "", valued: "-S -t" },
+    Runner { names: "ruby perl", first: "", flags: "", valued: "" },
+];
 
 /// 실행기에 맨 먼저 적은 것이 정말 있는 파일의 전체 경로면 그것이 서버의 파일이다.
 /// 나머지는 서버에 넘긴 값이라 비밀번호일 수 있으므로, 파일 이름처럼 보여도 쓰지 않는다.
+/// 모르는 옵션이 나오면 그 뒤가 무엇인지도 알 수 없으므로 그만둔다. 명령에 바로 적은 코드(`--eval` 등)도 그렇게 걸러진다.
 fn script<'a>(words: &'a [String], exists: &dyn Fn(&Path) -> bool) -> Option<&'a str> {
+    let has = |list: &str, w: &str| {
+        list.split(' ').any(|known| known.strip_suffix('*').map_or(known == w, |start| w.starts_with(start)))
+    };
     let mut args = words.iter().map(String::as_str).peekable();
-    let runner = Path::new(args.next()?).file_stem()?.to_string_lossy().to_lowercase();
-    if ["deno", "bun", "dotnet"].contains(&runner.as_str()) {
-        args.next_if(|w| ["run", "serve", "exec"].contains(w));
-    }
+    let name = Path::new(args.next()?).file_stem()?.to_string_lossy().to_lowercase();
+    let runner = RUNNERS.iter().find(|r| has(r.names, &name))?;
+    args.next_if(|w| has(runner.first, w));
     loop {
         let w = args.next()?;
-        if VALUED.contains(&w) {
+        if has(runner.valued, w) {
             args.next()?;
-        } else if !(FLAGS.contains(&w) || w.starts_with("-X") || w.starts_with('-') && w.contains('=')) {
+        } else if !has(runner.flags, w) {
             let path = Path::new(w);
             return (path.is_absolute() && exists(path)).then_some(w);
         }
@@ -537,10 +561,14 @@ mod tests {
         // 실행기에 맨 먼저 적은 파일만 본다
         for shown in [
             r"node --watch C:\work\serve.js --password C:\work\x.js",
-            r"node --require dotenv/config --port=80 C:\work\serve.js",
+            r"node --require dotenv/config --inspect=80 C:\work\serve.js",
             r"java -Xmx1g -cp C:\lib\a.jar -Dkey=1 -jar C:\work\serve.js",
             r#""C:\Program Files\deno\deno.exe" run --allow-net=:80 C:\work\serve.js"#,
             "bun C:/work/serve.js",
+            r"python -u -X dev C:\work\serve.js",
+            r"py -3.12 C:\work\serve.js",
+            r"php -S localhost:80 C:\work\serve.js",
+            r"dotnet exec C:\work\serve.js",
         ] {
             assert_eq!(of(Some(r"C:\Users\me"), shown).as_deref(), Some("serve.js"), "{shown}");
         }
@@ -555,7 +583,14 @@ mod tests {
             "node serve.js",
             r"node start C:\work\x.js",
             r"node -e 1 C:\work\x.js",
+            r"node --eval=1 C:\work\x.js",
+            r"node -pe 1 C:\work\x.js",
+            r"node --print=1 C:\work\x.js",
             r"node - C:\work\x.js",
+            r"php -r 1 C:\work\x.js",
+            r"bun run run C:\work\x.js",
+            r"dotnet run C:\work\x.js",
+            r"my-server C:\work\x.js",
             r"python - x.js",
             r"python -m http.server --password x.js",
             r"python -Imhttp.server C:\node_modules\x\y.js",
