@@ -1,8 +1,10 @@
 //! 메모리·CPU·시각·레지스트리 같은 Windows 쪽 작은 도우미.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
@@ -65,25 +67,40 @@ impl Cpu {
     }
 }
 
-/// 임시 파일이 차지하는 용량. 파일이 수십만 개일 수 있어서 다른 일을 방해하지 않게 뒤에서 천천히 센다.
-pub fn temp_size() -> u64 {
+/// 지금 스레드가 하는 일을 뒤로 미룬다. 파일이 수십만 개여도 다른 일을 방해하지 않는다.
+pub fn step_back() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
-    folder_size(&std::env::temp_dir())
 }
 
-fn folder_size(root: &Path) -> u64 {
-    let (mut size, mut left) = (0, vec![root.to_path_buf()]);
-    while let Some(folder) = left.pop() {
-        for f in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            // 다른 곳을 가리키는 바로 가기 폴더는 파일도 폴더도 아니어서 따라가지 않는다
-            match (f.file_type(), f.metadata()) {
-                (Ok(t), _) if t.is_dir() => left.push(f.path()),
-                (Ok(t), Ok(m)) if t.is_file() => size += m.len(),
-                _ => {}
-            }
-        }
+/// 메모리가 모자랄 때 쓰는 자리(페이징 파일)
+pub struct Paging {
+    pub size: u64,
+    /// 앱들이 쓰겠다고 맡아 둔 메모리가, RAM 과 페이징 파일을 합친 것의 몇 %인지
+    pub promised: f64,
+}
+
+/// 알 수 없으면 None. 페이징 파일을 꺼 두었으면 크기가 0이다.
+pub fn paging() -> Option<Paging> {
+    let mut p = PERFORMANCE_INFORMATION::default();
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    if let Some((size, promised)) = crate::hooks::paging() {
+        return Some(Paging { size, promised });
     }
-    size
+    if unsafe { GetPerformanceInfo(&mut p, size) }.is_err() || p.CommitLimit == 0 {
+        return None;
+    }
+    Some(Paging {
+        size: (p.CommitLimit.saturating_sub(p.PhysicalTotal) * p.PageSize) as u64,
+        promised: p.CommitTotal as f64 * 100.0 / p.CommitLimit as f64,
+    })
+}
+
+/// Windows 가 설치된 드라이브와 거기 남은 용량
+pub fn free_space() -> Option<(char, u64)> {
+    let drive = std::env::var("SystemDrive").ok()?.chars().next()?;
+    let mut free = 0;
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(format!(r"{drive}:\")), Some(&mut free), None, None) }.ok()?;
+    Some((drive, crate::hooks::free_space().unwrap_or(free)))
 }
 
 /// PC 가 깨어 있던 시간(ms). 절전 시간은 들어가지 않는다.
@@ -108,13 +125,38 @@ pub fn input_idle_ms() -> u32 {
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Date(pub u16, pub u16, pub u16);
 
+impl std::fmt::Display for Date {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.0, self.1, self.2)
+    }
+}
+
 impl Date {
+    /// `2026-01-31` 처럼 적은 것을 읽는다
+    pub fn parse(text: &str) -> Option<Self> {
+        let n: Vec<u16> = text.split('-').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+        let [y, m, d] = n[..] else { return None };
+        ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some(Date(y, m, d))
+    }
+
     /// 1970년 1월 1일부터 센 날수
     pub fn number(self) -> i64 {
         let (y, m, d) = (self.0 as i64 - (self.1 <= 2) as i64, self.1 as i64, self.2 as i64);
         // 3월부터 세면 윤일이 맨 끝에 온다
         let days = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
         y * 365 + y / 4 - y / 100 + y / 400 + days - 719_468
+    }
+
+    /// `days` 일 뒤의 날짜
+    pub fn after(self, days: i64) -> Self {
+        // `number` 를 거꾸로 센다. 400년마다 같은 달력이 되풀이된다.
+        let all = self.number() + days + 719_468;
+        let (ages, left) = (all.div_euclid(146_097), all.rem_euclid(146_097));
+        let years = (left - left / 1460 + left / 36_524 - left / 146_096) / 365;
+        let left = left - (365 * years + years / 4 - years / 100);
+        let month = (5 * left + 2) / 153; // 3월이 0
+        let (m, d) = (if month < 10 { month + 3 } else { month - 9 }, left - (153 * month + 2) / 5 + 1);
+        Date((ages * 400 + years + (m <= 2) as i64) as u16, m as u16, d as u16)
     }
 }
 
@@ -235,13 +277,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 폴더_안까지_용량을_센다() {
-        let root = std::env::temp_dir().join(format!("autoboost-test-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("a/b")).unwrap();
-        std::fs::write(root.join("1"), [0; 1000]).unwrap();
-        std::fs::write(root.join("a/b/2"), [0; 234]).unwrap();
-        assert_eq!(folder_size(&root), 1234);
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(folder_size(&root), 0);
+    fn 페이징_파일과_남은_용량을_읽는다() {
+        let p = paging().unwrap();
+        assert!(p.promised > 0.0 && p.promised <= 100.0, "{}", p.promised);
+        assert!(free_space().is_some_and(|(drive, free)| drive.is_ascii_alphabetic() && free > 0));
     }
 }

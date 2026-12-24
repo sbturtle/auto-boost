@@ -3,10 +3,11 @@
 //! 화면 코드(`ui`, `remove`, `tray`)는 Windows 함수를 직접 부르지 않고 여기 있는 것만 쓴다.
 //! 이미 사라진 창의 번호(HWND)를 넘겨도 Windows 가 실패로 답할 뿐이라, 부르는 쪽에서 지켜야 할 조건은 없다.
 
-use windows::core::{Result, BOOL, HSTRING, PCWSTR};
+use windows::core::{w, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
@@ -14,7 +15,7 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE};
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // ---------------------------------------------------------------- 메시지
@@ -519,10 +520,48 @@ pub fn first(name: &str) -> Result<bool> {
     }
 }
 
+/// 주소를 기본 브라우저나 Windows 설정으로 연다. 여는 데 오래 걸릴 수 있어서 창 스레드에서 부르지 않는다.
+pub fn open(url: &str) -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let r = ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
+        CoUninitialize();
+        r.0 as usize > 32
+    }
+}
+
+/// 휴지통에 든 것의 용량
+pub fn bin_size() -> u64 {
+    let mut b = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    unsafe { SHQueryRecycleBinW(None, &mut b) }.map_or(0, |_| b.i64Size.max(0) as u64)
+}
+
+/// 모든 드라이브의 휴지통을 비운다. 물어보는 것은 부르는 쪽에서 한다.
+pub fn empty_bin() -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let r = SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+        CoUninitialize();
+        r.is_ok()
+    }
+}
+
 /// 이미 떠 있는 우리 창에 알린다. 그 창이 앞으로 나올 수 있게 허락해 준다.
 pub fn call(class: &str, message: u32) {
     if let Ok(h) = unsafe { FindWindowW(&HSTRING::from(class), None) } {
         let _ = unsafe { AllowSetForegroundWindow(pid_of(h)) };
         post(h, message, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 다른_프로그램으로_연다() {
+        // 할 일을 주지 않으면 아무것도 띄우지 않고 바로 끝나는 프로그램
+        let quiet = format!(r"{}\System32\rundll32.exe", std::env::var("SystemRoot").unwrap());
+        assert!(open(&quiet));
     }
 }

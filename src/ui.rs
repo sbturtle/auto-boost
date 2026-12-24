@@ -1,27 +1,34 @@
 //! 창과 트레이 메뉴. 상태(App)는 창 스레드에서만 만지고, 정리 작업만 다른 스레드에서 돈다.
 //! 창의 배치와 그리기는 `ui/view.rs`, 앱 기록 화면은 `ui/page.rs`, 작은 위젯은 `ui/widget.rs`,
-//! 위젯을 꾸미는 화면은 `ui/looks.rs` 에 있다.
+//! 위젯을 꾸미는 화면은 `ui/looks.rs`, 로컬 서버 화면은 `ui/servers.rs`, 디스크 정리 화면은
+//! `ui/clean.rs` 에 있다.
 
+mod clean;
 mod looks;
 mod page;
+mod servers;
 mod view;
 mod water;
 mod widget;
 
 use crate::boost::{self, Method, Outcome};
+use crate::clean::{Kind, Survey, Swept};
 use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
 use crate::pet::Pet;
 use crate::picture::{Picture, Taken};
 use crate::record::{self, By, Recorder};
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
+use crate::servers::{Finder, Seen, Server, Stopped};
 use crate::settings::{Settings, WIDGET_SIZE};
 use crate::sys::{self, Cpu, Memory};
 use crate::tray::Tray;
 use crate::update::{self, Found, Version};
 use crate::win::{self, Cursor, Message};
+use clean::Clean;
 use looks::TINT_COUNT;
 use page::Page;
+use servers::Servers;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -53,7 +60,7 @@ const REPEAT: usize = 4; // −/+ 를 누르고 있을 때
 const SAVE: usize = 5; // 설정 저장(연속 변경은 한 번으로 모은다)
 const TRAY: usize = 6; // 트레이 등록 재시도
 const UPDATE: usize = 7; // 새 버전 확인
-const TIDY: usize = 8; // 오래된 앱 기록 지우기
+const TIDY: usize = 8; // 오래된 앱 기록과 임시 파일 지우기
 
 /// 메뉴에서 위젯 크기를 고르는 번호. 여기부터 하나씩 늘어난다.
 const SIZE_ID: usize = 10;
@@ -73,11 +80,24 @@ enum Ctl {
     Widget,
     Autostart,
     Update,
-    /// 앱 기록 화면을 여닫는다
+    /// 앱 기록 화면을 연다. 다른 화면에서는 설정으로 돌아간다.
     Records,
-    // 앱 기록 화면
+    /// 서버 화면과 정리 화면을 연다
+    Servers,
+    Clean,
+    // 앞뒤로 넘기기(앱 기록, 서버)
     Older,
     Newer,
+    // 서버 화면. 몇 번째 줄인지로 적는다.
+    Visit(usize),
+    Halt(usize),
+    // 정리 화면
+    Sweep,
+    Pick(Kind),
+    Tidy,
+    Startup,
+    Storage,
+    // 앱 기록 화면
     Rank(By),
     Record,
     Erase,
@@ -94,12 +114,32 @@ enum Ctl {
 }
 
 /// Tab 으로 옮겨 다니는 순서. 지금 화면에 없는 것은 `enabled` 가 걸러 낸다.
-const FOCUS: [Ctl; 23 + Pet::ALL.len() + TINT_COUNT + widget::SIZES.len()] = [
+const FOCUS: [Ctl; 33 + 2 * servers::SHOWN + Pet::ALL.len() + TINT_COUNT + widget::SIZES.len()] = [
     Ctl::Power,
     Ctl::Value(Field::Threshold),
     Ctl::Records,
+    Ctl::Servers,
+    Ctl::Clean,
     Ctl::Older,
     Ctl::Newer,
+    Ctl::Visit(0),
+    Ctl::Halt(0),
+    Ctl::Visit(1),
+    Ctl::Halt(1),
+    Ctl::Visit(2),
+    Ctl::Halt(2),
+    Ctl::Visit(3),
+    Ctl::Halt(3),
+    Ctl::Visit(4),
+    Ctl::Halt(4),
+    Ctl::Sweep,
+    Ctl::Pick(Kind::Temp),
+    Ctl::Pick(Kind::Reports),
+    Ctl::Pick(Kind::Browser),
+    Ctl::Pick(Kind::Bin),
+    Ctl::Tidy,
+    Ctl::Startup,
+    Ctl::Storage,
     Ctl::Rank(By::Time),
     Ctl::Rank(By::Memory),
     Ctl::Rank(By::Cpu),
@@ -148,6 +188,8 @@ enum Sheet {
     Settings,
     Records,
     Looks,
+    Servers,
+    Clean,
 }
 
 /// 열려 있는 조절 판
@@ -170,9 +212,12 @@ struct Drag {
 enum News {
     Boosted(Outcome),
     Found(Option<Found>),
-    /// 임시 파일의 용량
-    Temp(u64),
+    /// 비울 수 있는 용량과, 화면을 보면서 기다린 것인지
+    Weighed(Survey, bool),
+    Swept(Vec<Kind>, Swept, Survey),
     Picture(Taken),
+    Servers(Box<Finder>, Seen),
+    Stopped(Server, Stopped),
     Switched(bool),
 }
 
@@ -204,13 +249,11 @@ struct App {
     boosted_at: u64,
     mem: Memory,
     cpu: Cpu,
-    /// 임시 파일의 용량. 아직 재지 못했으면 없다.
-    temp: Option<u64>,
-    /// 임시 파일을 재기 시작한 때
-    temp_at: Option<u64>,
     recorder: Recorder,
     sheet: Sheet,
     page: Page,
+    servers: Servers,
+    clean: Clean,
     /// 사용자가 고른 그림
     own: Option<Picture>,
     /// 고른 그림을 가져오는 중인지. 다 가져오면 바로 띄울지도 함께 둔다.
@@ -239,8 +282,9 @@ struct App {
     drag: Option<Drag>,
     /// 마지막으로 휠을 굴린 값과 자리. 기준선이 마우스 밑에서 빠져나가도 이어서 굴릴 수 있게 한다.
     wheel: Option<(Field, f32, f32)>,
-    /// 스위치 손잡이 위치(0=끔, 1=켬): 전원, 늦추기, 끄기, 시작 프로그램, 자동 업데이트, 위젯, 앱 기록
-    knobs: [f32; 7],
+    /// 스위치 손잡이 위치(0=끔, 1=켬): 전원, 늦추기, 끄기, 시작 프로그램, 자동 업데이트, 위젯, 앱 기록,
+    /// 정리할 것 넷, 알아서 정리하기
+    knobs: [f32; 12],
     water: Water,
     last_frame: Option<Instant>,
     widget: Widget,
@@ -271,11 +315,11 @@ impl App {
             boosted_at: 0,
             mem: sys::memory(),
             cpu: Cpu::default(),
-            temp: None,
-            temp_at: None,
             recorder: Recorder::new(),
             sheet: Sheet::Settings,
             page: Page::new(),
+            servers: Servers::new(),
+            clean: Clean::default(),
             own: Picture::load(),
             taking: None,
             trouble: None,
@@ -296,7 +340,7 @@ impl App {
             edit: None,
             drag: None,
             wheel: None,
-            knobs: [0.0; 7],
+            knobs: [0.0; 12],
             water: Water::at(0.0),
             last_frame: None,
             widget,
@@ -342,10 +386,11 @@ impl App {
         win::redraw(self.hwnd, Some(&r));
     }
 
-    fn switches(&self) -> [bool; 7] {
-        let r = &self.s.rules;
-        let s = &self.s;
-        [self.watch.is_some(), r.slow_on, r.stop_on, self.autostart, s.update, s.widget, s.record]
+    fn switches(&self) -> [bool; 12] {
+        let (s, r) = (&self.s, &self.s.rules);
+        let [temp, reports, browser, bin] = Kind::ALL.map(|k| self.clean.chosen(k));
+        let on = self.watch.is_some();
+        [on, r.slow_on, r.stop_on, self.autostart, s.update, s.widget, s.record, temp, reports, browser, bin, s.tidy]
     }
 
     fn open(&self) -> bool {
@@ -490,7 +535,13 @@ impl App {
     /// 받아 둔 새 버전이 있으면, 창이 닫혀 있고 하던 일이 없을 때 바꾼다
     fn switch_if_idle(&mut self) {
         let Update::Ready(new) = self.update else { return };
-        let busy = self.boosting || self.menu_open || self.taking.is_some() || self.widget.held() || self.open();
+        let busy = self.boosting
+            || self.clean.sweeping
+            || self.servers.busy()
+            || self.menu_open
+            || self.taking.is_some()
+            || self.widget.held()
+            || self.open();
         if busy || !self.save() {
             return;
         }
@@ -524,11 +575,11 @@ impl App {
                 self.switch_if_idle();
             }
             News::Found(r) => self.found(r),
-            News::Temp(size) => {
-                self.temp = Some(size);
-                self.redraw();
-            }
+            News::Weighed(survey, waited) => self.weighed(survey, waited),
+            News::Swept(kinds, done, survey) => self.swept(kinds, done, survey),
             News::Picture(p) => self.took(p),
+            News::Servers(finder, seen) => self.saw_servers(*finder, seen),
+            News::Stopped(server, how) => self.stopped_server(server, how),
             News::Switched(true) => return true,
             News::Switched(false) => {
                 self.update = Update::Reverted;
@@ -552,15 +603,6 @@ impl App {
         self.look_again();
         self.refresh_tray();
         self.animate();
-    }
-
-    /// 임시 파일은 한나절에 한 번만 잰다
-    fn weigh_temp(&mut self) {
-        let now = sys::awake_ms();
-        if self.temp_at.is_none_or(|at| now - at > 12 * 60 * MINUTE) {
-            self.temp_at = Some(now);
-            self.behind(|| News::Temp(sys::temp_size()));
-        }
     }
 
     fn refresh_tray(&mut self) {
@@ -670,9 +712,12 @@ impl App {
         match c {
             Ctl::Minus | Ctl::Plus | Ctl::Entry => self.edit.is_some(),
             Ctl::Minimize | Ctl::Close | Ctl::Power | Ctl::Value(Field::Threshold) | Ctl::Records => true,
+            Ctl::Older | Ctl::Newer if self.sheet == Sheet::Servers => self.servers_enabled(c),
             Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_enabled(c),
+            Ctl::Visit(_) | Ctl::Halt(_) => self.servers_enabled(c),
+            Ctl::Sweep | Ctl::Pick(_) | Ctl::Tidy | Ctl::Startup | Ctl::Storage => self.clean_enabled(c),
             Ctl::Pet(_) | Ctl::Tint(_) | Ctl::Size(_) => self.looks_enabled(c),
-            Ctl::Widget => self.sheet != Sheet::Records,
+            Ctl::Widget => matches!(self.sheet, Sheet::Settings | Sheet::Looks),
             _ if self.sheet != Sheet::Settings => false,
             Ctl::Value(Field::SlowAfter | Field::SlowEvery) => self.s.rules.slow_on,
             Ctl::Value(Field::StopAfter) => self.s.rules.stop_on,
@@ -744,6 +789,11 @@ impl App {
             Ctl::Records if self.sheet == Sheet::Settings => self.turn_to(Sheet::Records),
             Ctl::Records => self.turn_to(Sheet::Settings),
             Ctl::Looks => self.turn_to(Sheet::Looks),
+            Ctl::Servers => self.turn_to(Sheet::Servers),
+            Ctl::Clean => self.turn_to(Sheet::Clean),
+            Ctl::Sweep | Ctl::Pick(_) | Ctl::Tidy | Ctl::Startup | Ctl::Storage => self.clean_activate(c),
+            Ctl::Older | Ctl::Newer if self.sheet == Sheet::Servers => self.servers_activate(c),
+            Ctl::Visit(_) | Ctl::Halt(_) => self.servers_activate(c),
             Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_activate(c),
             Ctl::Pet(_) | Ctl::Tint(_) | Ctl::Size(_) => self.looks_activate(c),
             // 창 단추는 상태를 놓은 뒤에 창 함수가 처리한다. −/+ 는 누르는 순간 이미 움직였다.
@@ -756,6 +806,8 @@ impl App {
     fn turn_to(&mut self, sheet: Sheet) {
         self.show_sheet(sheet);
         self.open_page();
+        self.open_servers();
+        self.open_clean();
     }
 
     /// 새 화면에 없는 것에 초점이 있었으면 그 화면을 여닫는 단추나 고른 캐릭터로 옮긴다
@@ -768,6 +820,8 @@ impl App {
             self.focus = Some(match (was, sheet) {
                 (_, Sheet::Looks) => Ctl::Pet(self.s.pet),
                 (Sheet::Looks, _) => Ctl::Looks,
+                (Sheet::Servers, Sheet::Settings) => Ctl::Servers,
+                (Sheet::Clean, Sheet::Settings) => Ctl::Clean,
                 _ => Ctl::Records,
             });
         }
@@ -787,6 +841,8 @@ impl App {
             down => {
                 self.commit();
                 self.calm(down);
+                self.calm_servers(down);
+                self.calm_clean(down);
                 self.focus = down.filter(|c| FOCUS.contains(c));
                 if down == Some(Ctl::Value(Field::Threshold)) {
                     self.drag = Some(Drag { from_y: y, from: self.s.rules.threshold, moved: false });
@@ -872,6 +928,8 @@ impl App {
             VK_TAB => {
                 self.commit();
                 self.calm(None);
+                self.calm_servers(None);
+                self.calm_clean(None);
                 let usable: Vec<Ctl> = FOCUS.into_iter().filter(|&c| self.enabled(c)).collect();
                 let n = usable.len();
                 let at = self.focus.and_then(|f| usable.iter().position(|&c| c == f));
@@ -1216,6 +1274,7 @@ fn window(m: &Message) -> Option<LRESULT> {
             TICK => {
                 a.show_widget();
                 a.measure();
+                a.look_for_servers();
                 a.switch_if_idle(); // 새 버전을 받았을 때 위젯을 누르고 있었으면 놓은 뒤에 바꾼다
             }
             CHECK => a.check(),
@@ -1231,7 +1290,10 @@ fn window(m: &Message) -> Option<LRESULT> {
             }
             TRAY => a.refresh_tray(),
             UPDATE => a.look_for_update(),
-            TIDY => record::tidy(),
+            TIDY => {
+                record::tidy();
+                a.tidy_up();
+            }
             _ => {}
         })
         .is_some(),

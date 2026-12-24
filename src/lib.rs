@@ -7,6 +7,7 @@
 mod apps;
 #[allow(unsafe_code)]
 mod boost;
+mod clean;
 #[allow(unsafe_code)]
 mod gfx;
 #[allow(unsafe_code)]
@@ -21,6 +22,7 @@ mod process;
 mod record;
 mod remove;
 mod rules;
+mod servers;
 mod settings;
 #[allow(unsafe_code)]
 mod signature;

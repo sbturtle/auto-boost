@@ -148,11 +148,7 @@ impl App {
         let t = &self.theme;
         let day = self.day_name();
         g.text(&format!("{day} 많이 쓴 앱"), rect(L, 285.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
-        for (c, d) in [(Ctl::Older, -1.0), (Ctl::Newer, 1.0)] {
-            let (a, on) = (self.area(c), self.enabled(c));
-            g.fill(a, 16.0, if on && self.hover == Some(c) { t.pressed } else { t.panel });
-            chevron(g, a.mid(), d, if on { t.text } else { t.off });
-        }
+        self.draw_turn(g);
         g.fill(TABS, 11.0, t.well);
         for (by, name) in [(By::Time, "쓴 시간"), (By::Memory, "메모리"), (By::Cpu, "CPU")] {
             self.draw_choice(g, Ctl::Rank(by), name, self.page.by == by);
@@ -257,6 +253,18 @@ impl App {
         g.fill(a, 23.0, mix(t.blue, rgb(0x0B2E73), shade));
         g.text("기록 시작하기", a, Font::Strong, Align::Center, WHITE);
         g.text("언제든 끄고 지울 수 있어요", rect(0.0, H - 118.0, W, 20.0), Font::Small, Align::Center, t.sub);
+    }
+}
+
+impl App {
+    /// 앞뒤로 넘기는 단추
+    pub fn draw_turn(&self, g: &Gfx) {
+        let t = &self.theme;
+        for (c, d) in [(Ctl::Older, -1.0), (Ctl::Newer, 1.0)] {
+            let (a, on) = (self.area(c), self.enabled(c));
+            g.fill(a, 16.0, if on && self.hover == Some(c) { t.pressed } else { t.panel });
+            chevron(g, a.mid(), d, if on { t.text } else { t.off });
+        }
     }
 }
 

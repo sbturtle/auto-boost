@@ -154,13 +154,11 @@ pub fn folder() -> Option<PathBuf> {
 }
 
 fn file(d: Date) -> String {
-    format!("{:04}-{:02}-{:02}.txt", d.0, d.1, d.2)
+    format!("{d}.txt")
 }
 
 fn date_of(file: &str) -> Option<Date> {
-    let n: Vec<u16> = file.strip_suffix(".txt")?.split('-').map(|p| p.parse().ok()).collect::<Option<_>>()?;
-    let [y, m, d] = n[..] else { return None };
-    ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some(Date(y, m, d))
+    Date::parse(file.strip_suffix(".txt")?)
 }
 
 /// 기록이 있는 날. 오래된 날부터.
@@ -428,5 +426,10 @@ mod tests {
         assert_eq!(Date(2026, 1, 1).number() - Date(2025, 12, 31).number(), 1);
         assert_eq!(Date(2028, 3, 1).number() - Date(2028, 2, 28).number(), 2); // 윤년
         assert_eq!(Date(1970, 1, 1).number(), 0);
+        assert_eq!(Date(2028, 2, 28).after(2), Date(2028, 3, 1));
+        assert_eq!(Date(2026, 12, 30).after(3), Date(2027, 1, 2));
+        for n in 0..60_000 {
+            assert_eq!(Date(1970, 1, 1).after(n).number(), n);
+        }
     }
 }
