@@ -1,8 +1,9 @@
 //! 앱을 얼마나 썼는지 하루 단위로 모은다. `%LOCALAPPDATA%\AutoBoost\records\2026-01-31.txt` 처럼 날마다 파일 하나다.
 //! 앱 이름과 합계만 남기고, 창 제목이나 연 파일은 보지 않는다. 어디로도 보내지 않는다.
 
-use crate::apps::{processes, Names, WINDOWS};
+use crate::apps::{Names, WINDOWS};
 use crate::hooks;
+use crate::process::processes;
 use crate::rules::MINUTE;
 use crate::sys::{self, Date};
 use std::collections::{BTreeMap, HashMap};

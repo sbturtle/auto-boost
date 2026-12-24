@@ -1,17 +1,15 @@
 //! 메모리·CPU·시각·레지스트리 같은 Windows 쪽 작은 도우미.
 
 use std::path::{Path, PathBuf};
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_MODE_BACKGROUND_BEGIN,
+    GetCurrentThread, GetSystemTimes, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
 };
 use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 #[derive(Clone, Copy, Default)]
 pub struct Memory {
@@ -133,30 +131,6 @@ pub fn today() -> Date {
 
 pub fn clock_hhmm() -> String {
     date_time().1
-}
-
-pub fn window_pid(hwnd: HWND) -> u32 {
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    pid
-}
-
-/// 실행 파일 전체 경로(소문자)
-pub fn image_path(pid: u32) -> Option<String> {
-    Some(image_file(pid)?.to_lowercase())
-}
-
-/// 실행 파일 전체 경로
-pub fn image_file(pid: u32) -> Option<String> {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
-        let _ = CloseHandle(h);
-        r.ok()?;
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    }
 }
 
 fn reg_u32(key: PCWSTR, name: PCWSTR) -> Option<u32> {

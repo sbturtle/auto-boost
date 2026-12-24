@@ -6,7 +6,6 @@ use super::water::{Stir, Water};
 use super::*;
 use crate::gfx::{alpha, mix, rect, rgb, Align, Buffer, Color, Font};
 use crate::pet;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 // ---------------------------------------------------------------- 배치 (배율 100% 기준)
 
@@ -129,25 +128,15 @@ pub struct Widget {
 
 impl Widget {
     /// 창 두 개를 숨긴 채로 만든다
-    pub fn new(me: HINSTANCE) -> Result<Self> {
-        let class = w!("AutoBoostWidget");
-        let make = |style: WINDOW_EX_STYLE, owner: Option<HWND>| unsafe {
-            let style = style | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            let name = w!("자동 부스트 위젯");
-            CreateWindowExW(style, class, name, WS_POPUP, 0, 0, 0, 0, owner, None, Some(me), None)
+    pub fn new() -> Result<Self> {
+        const CLASS: &str = "AutoBoostWidget";
+        win::register::<Card>(CLASS, CS_DBLCLKS, Cursor::Hand, false)?;
+        let make = |extra: WINDOW_EX_STYLE, owner: Option<HWND>| {
+            let extra = extra | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let title = "자동 부스트 위젯";
+            win::create(win::New { class: CLASS, title, style: WS_POPUP, extra, at: (0, 0), size: (0, 0), owner })
         };
-        unsafe {
-            RegisterClassExW(&WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: CS_DBLCLKS,
-                lpfnWndProc: Some(window),
-                hInstance: me,
-                hCursor: LoadCursorW(None, IDC_HAND)?,
-                lpszClassName: class,
-                ..Default::default()
-            });
-        }
-        // 주인이 있는 창은 늘 주인보다 위에 있으므로 카드가 그림자에 덮이지 않는다
+        // 카드의 주인을 그림자로 두어, 카드가 그림자에 덮이지 않게 한다
         let shade = make(WS_EX_TRANSPARENT, None)?;
         let hwnd = make(WINDOW_EX_STYLE(0), Some(shade))?;
         Ok(Widget {
@@ -190,7 +179,7 @@ impl Widget {
     }
 
     pub fn monitor(&self) -> HMONITOR {
-        monitor_at(self.at.0 + self.px(CARD.w) / 2, self.at.1 + self.px(CARD.h) / 2)
+        win::monitor_at(self.at.0 + self.px(CARD.w) / 2, self.at.1 + self.px(CARD.h) / 2)
     }
 
     pub fn held(&self) -> bool {
@@ -218,40 +207,14 @@ const UNDER: Rect = rect(CARD.x - 12.0, CARD.y - 8.0, CARD.w + 24.0, CARD.h + 24
 
 // ---------------------------------------------------------------- 자리
 
-pub fn monitor_at(x: i32, y: i32) -> HMONITOR {
-    unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }
-}
-
 fn dpi_at(m: HMONITOR) -> u32 {
-    let (mut x, mut y) = (96, 96);
-    let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
-    hooks::dpi().unwrap_or(x)
+    hooks::dpi().unwrap_or_else(|| win::dpi_at(m))
 }
 
 /// 모니터를 알아보는 값. 배율이나 해상도를 바꿔도 그대로고, 다른 모니터면 다르다.
 fn id_of(m: HMONITOR) -> u32 {
-    if let Some(fake) = hooks::monitor() {
-        return fake;
-    }
-    let mut i = MONITORINFOEXW::default();
-    i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let mut d = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
-    let hash = |name: &[u16]| {
-        let name = name.iter().take_while(|c| **c != 0);
-        name.fold(0x811C_9DC5, |h: u32, c| (h ^ *c as u32).wrapping_mul(0x0100_0193))
-    };
-    unsafe {
-        let _ = GetMonitorInfoW(m, &mut i as *mut _ as *mut MONITORINFO);
-        let mut n = 0;
-        while EnumDisplayDevicesW(PCWSTR(i.szDevice.as_ptr()), n, &mut d, EDD_GET_DEVICE_INTERFACE_NAME).as_bool() {
-            // 떼어 낸 모니터도 목록에 남아 있을 수 있어서 켜진 것을 찾는다
-            if d.StateFlags.contains(DISPLAY_DEVICE_ACTIVE) && d.DeviceID[0] != 0 {
-                return hash(&d.DeviceID);
-            }
-            n += 1;
-        }
-    }
-    hash(&i.szDevice) // 이름이 없는 가상 모니터
+    let hash = |h: u32, c: u16| (h ^ c as u32).wrapping_mul(0x0100_0193);
+    hooks::monitor().unwrap_or_else(|| win::monitor_name(m).into_iter().fold(0x811C_9DC5, hash))
 }
 
 /// 화면 가장자리에서 띄우는 간격
@@ -309,21 +272,15 @@ pub fn beside(card: &RECT, (w, h): (i32, i32), area: &RECT, gap: i32, now: Optio
 /// 그 화면을 통째로 덮은 창이 있는지(동영상, 게임, 발표)
 fn covered(m: HMONITOR) -> bool {
     let all = screen(m).0;
-    let mut r = RECT::default();
-    let mut class = [0u16; 16];
-    unsafe {
-        let top = |x, y| GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
-        let one = top(all.left + 1, all.top + 1);
-        if one.is_invalid() || one != top(all.right - 2, all.bottom - 2) || GetWindowRect(one, &mut r).is_err() {
-            return false;
-        }
-        let fills = r.left <= all.left && r.top <= all.top && r.right >= all.right && r.bottom >= all.bottom;
-        // 작업 표시줄이 없거나 숨는 화면에서는 최대화한 창과 바탕화면도 화면을 다 덮는다
-        let titled = GetWindowLongW(one, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
-        let len = GetClassNameW(one, &mut class).max(0) as usize;
-        let name = String::from_utf16_lossy(&class[..len]);
-        fills && !(titled && IsZoomed(one).as_bool()) && name != "Progman" && name != "WorkerW"
+    let Some(top) = win::top_at(all.left + 1, all.top + 1) else { return false };
+    if win::top_at(all.right - 2, all.bottom - 2) != Some(top) {
+        return false;
     }
+    let Some(r) = win::rect_of(top) else { return false };
+    let fills = r.left <= all.left && r.top <= all.top && r.right >= all.right && r.bottom >= all.bottom;
+    // 작업 표시줄이 없거나 숨는 화면에서는 최대화한 창과 바탕화면도 화면을 다 덮는다
+    let plain = win::titled(top) && win::zoomed(top);
+    fills && !plain && !["Progman", "WorkerW"].contains(&win::class_of(top).as_str())
 }
 
 impl App {
@@ -347,7 +304,7 @@ impl App {
             }
         }
         for h in [self.widget.shade, self.widget.hwnd] {
-            let _ = unsafe { ShowWindow(h, if show { SW_SHOWNA } else { SW_HIDE }) };
+            win::show(h, if show { SW_SHOWNA } else { SW_HIDE });
         }
         self.animate();
     }
@@ -365,7 +322,7 @@ impl App {
     fn widget_spot(&self) -> ((i32, i32), HMONITOR) {
         match self.s.widget_at {
             Some((x, y)) => {
-                let m = monitor_at(x.saturating_add(CARD.w as i32 / 2), y.saturating_add(CARD.h as i32 / 2));
+                let m = win::monitor_at(x.saturating_add(CARD.w as i32 / 2), y.saturating_add(CARD.h as i32 / 2));
                 let at = match self.widget.stay {
                     Some((at, id)) if id == id_of(m) => at,
                     _ if self.s.widget_screen.is_none() => self.old_spot((x, y), m),
@@ -373,7 +330,7 @@ impl App {
                 };
                 (at, m)
             }
-            None => ((i32::MAX, i32::MAX), unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }),
+            None => ((i32::MAX, i32::MAX), win::main_monitor()),
         }
     }
 
@@ -449,7 +406,7 @@ impl App {
 
     /// 창이 위젯을 가리는 자리에 있으면 비키게 한다
     fn ask_room(&self) {
-        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_APP_ROOM, WPARAM(0), LPARAM(0)) };
+        win::post(self.hwnd, WM_APP_ROOM, 0);
     }
 
     /// 그 화면 안에서 `at` 에 가장 가까운 곳에 놓는다
@@ -467,17 +424,8 @@ impl App {
             return;
         }
         let w = &self.widget;
-        unsafe {
-            // 그림자가 뒤처지지 않게 한 번에 옮긴다
-            let Ok(mut all) = BeginDeferWindowPos(2) else { return };
-            for (h, r) in [(w.shade, UNDER), (w.hwnd, BODY)] {
-                let (at, _) = w.place(r);
-                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-                let Ok(next) = DeferWindowPos(all, h, None, at.x, at.y, 0, 0, flags) else { return };
-                all = next;
-            }
-            let _ = EndDeferWindowPos(all);
-        }
+        // 그림자가 뒤처지지 않게 한 번에 옮긴다
+        win::place_all(&[(w.shade, w.place(UNDER).0), (w.hwnd, w.place(BODY).0)]);
     }
 
     // --- 입력 ---
@@ -494,7 +442,7 @@ impl App {
         let (x, y) = w.point(at);
         w.press = Some(Press {
             part: part(x, y),
-            from: to_screen(w.hwnd, at),
+            from: win::to_screen(w.hwnd, at),
             grip: (x - CARD.x, y - CARD.y),
             card: w.card(),
             size,
@@ -502,7 +450,7 @@ impl App {
             moved: false,
             pulled: false,
         });
-        unsafe { SetCapture(w.hwnd) };
+        win::capture(w.hwnd);
         self.animate();
     }
 
@@ -518,14 +466,14 @@ impl App {
             }
             return;
         };
-        let (x, y) = to_screen(w.hwnd, at);
+        let (x, y) = win::to_screen(w.hwnd, at);
         if !p.moved {
             if (x - p.from.0).abs().max((y - p.from.1).abs()) <= slack {
                 return; // 살짝 흔들린 클릭을 끌기로 보지 않는다
             }
             p.moved = true;
             if !p.part.is_edge() {
-                unsafe { SetCursor(LoadCursorW(None, IDC_SIZEALL).ok()) };
+                Cursor::Move.set();
             }
         }
         if p.part.is_edge() {
@@ -543,7 +491,7 @@ impl App {
             let size = if full { chosen } else { percent_of(size, by, real).min(most.max(*WIDGET_SIZE.start())) };
             return self.size_widget(size, card, left);
         }
-        let (m, grip) = (monitor_at(x, y), p.grip);
+        let (m, grip) = (win::monitor_at(x, y), p.grip);
         let z = self.widget_dpi(m) as f32 / 96.0;
         self.put_widget((x - (grip.0 * z) as i32, y - (grip.1 * z) as i32), m);
     }
@@ -746,30 +694,30 @@ impl App {
 
 // ---------------------------------------------------------------- 창
 
-fn to_screen(hwnd: HWND, (x, y): (i32, i32)) -> (i32, i32) {
-    let mut p = POINT { x, y };
-    let _ = unsafe { ClientToScreen(hwnd, &mut p) };
-    (p.x, p.y)
+struct Card;
+
+impl win::Answer for Card {
+    fn answer(m: &Message) -> Option<LRESULT> {
+        window(m)
+    }
 }
 
-extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match msg {
+fn window(m: &Message) -> Option<LRESULT> {
+    let (hwnd, l) = (m.hwnd, m.l);
+    match m.id {
         // 눌러도 쓰고 있던 창이 뒤로 가지 않는다
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
         WM_MOUSEMOVE => {
             track_leave(hwnd);
             app(|a| a.move_widget(point(l)));
         }
         WM_SETCURSOR => {
-            let mut p = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut p) };
             let edge = app(|a| {
-                let (x, y) = a.widget.point(to_client(hwnd, (p.x, p.y)));
+                let (x, y) = a.widget.point(win::to_client(hwnd, win::mouse()));
                 part(x, y).is_edge()
             });
-            let id = if edge == Some(true) { IDC_SIZEWE } else { IDC_HAND };
-            unsafe { SetCursor(LoadCursorW(None, id).ok()) };
-            return LRESULT(1);
+            if edge == Some(true) { Cursor::LeftRight } else { Cursor::Hand }.set();
+            return Some(LRESULT(1));
         }
         WM_MOUSELEAVE => {
             app(|a| {
@@ -783,7 +731,7 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_LBUTTONUP => {
             let part = app(|a| a.release_widget(Some(point(l)))).flatten();
-            let _ = unsafe { ReleaseCapture() };
+            win::release();
             match part {
                 Some(Part::Card | Part::Left | Part::Right) => {
                     if let Some(main) = app(|a| a.hwnd) {
@@ -811,9 +759,9 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             app(|a| a.fit_widget());
         }
         WM_CLOSE => {}
-        _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        _ => return None,
     }
-    LRESULT(0)
+    Some(LRESULT(0))
 }
 
 #[cfg(test)]
