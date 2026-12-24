@@ -4,6 +4,7 @@ use crate::boost::Method;
 use crate::hooks;
 use crate::pet::Pet;
 use crate::rules::{Field, Rules};
+use crate::sys::Date;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,10 @@ pub struct Settings {
     pub widget: bool,
     /// 앱을 얼마나 썼는지 모을지. 사용자가 직접 켰을 때만 모은다.
     pub record: bool,
+    /// 오래된 임시 파일을 며칠마다 알아서 지울지
+    pub tidy: bool,
+    /// 마지막으로 정리한 날
+    pub tidied: Option<Date>,
     /// 사용자가 위젯을 옮겨 둔 자리(화면 픽셀). 옮긴 적이 없으면 없다.
     pub widget_at: Option<(i32, i32)>,
     /// 그 자리가 있는 모니터. 모니터를 떼었는지 알아볼 때 쓴다. 1.2.0까지의 설정에는 없다.
@@ -49,6 +54,8 @@ impl Default for Settings {
             update: true,
             widget: false,
             record: false,
+            tidy: false,
+            tidied: None,
             widget_at: None,
             widget_screen: None,
             widget_size: 100,
@@ -77,11 +84,14 @@ impl Settings {
     fn format(&self) -> String {
         let r = &self.rules;
         let mut s = format!(
-            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\npet={}\nrecord={}\n",
+            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\npet={}\nrecord={}\ntidy={}\n",
             self.on, r.threshold, r.every, r.slow_on, r.slow_after, r.slow_every, r.stop_on, r.stop_after,
             if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update, self.widget,
-            self.widget_size, self.pet.key(), self.record,
+            self.widget_size, self.pet.key(), self.record, self.tidy,
         );
+        if let Some(d) = self.tidied {
+            s += &format!("tidied={d}\n");
+        }
         if let Some(c) = self.tint {
             s += &format!("pet_color={c:06x}\n");
         }
@@ -120,6 +130,7 @@ impl Settings {
                 ("update", Ok(b)) => s.update = b,
                 ("widget", Ok(b)) => s.widget = b,
                 ("record", Ok(b)) => s.record = b,
+                ("tidy", Ok(b)) => s.tidy = b,
                 _ => {}
             }
             if k == "method" {
@@ -127,6 +138,9 @@ impl Settings {
             }
             if let ("pet", Some(p)) = (k, Pet::ALL.into_iter().find(|p| p.key() == v)) {
                 s.pet = p;
+            }
+            if k == "tidied" {
+                s.tidied = Date::parse(v);
             }
             if k == "pet_color" {
                 s.tint = u32::from_str_radix(v, 16).ok().filter(|c| *c <= 0xFFFFFF);
@@ -168,6 +182,8 @@ mod tests {
             update: false,
             widget: true,
             record: true,
+            tidy: true,
+            tidied: Some(Date(2026, 12, 4)),
             widget_at: Some((-2100, 40)), // 왼쪽 모니터는 좌표가 음수다
             widget_screen: Some(0x00C0FFEE),
             widget_size: 135,

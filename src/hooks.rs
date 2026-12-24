@@ -4,6 +4,7 @@
 #[cfg(feature = "test-hooks")]
 mod on {
     use crate::gfx::Buffer;
+    use crate::servers::{By, Seen, Server};
     use std::{fs, io::Write, path::PathBuf, time::Duration};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{GdiFlush, GetObjectW, DIBSECTION};
@@ -78,6 +79,54 @@ mod on {
     /// 진짜 열쇠 없이도 서명해 볼 수 있게, `key` 파일에 적힌 공개 열쇠로 한 서명도 받아들인다
     pub fn key() -> Option<String> {
         fs::read_to_string(dir()?.join("key")).ok().map(|s| s.trim().to_string())
+    }
+    /// 시험이 사용자의 서버를 보거나 끄지 않게, `ports` 파일에 적힌 번호(pid)의 프로그램만 본다
+    pub fn may_see(pid: u32) -> bool {
+        let Some(d) = dir() else { return true };
+        let text = fs::read_to_string(d.join("ports")).unwrap_or_default();
+        text.split_whitespace().any(|n| n.parse() == Ok(pid))
+    }
+    /// 소개 그림을 찍을 때 쓰는 지어낸 서버들. 한 줄에 `포트|이름|종류|켠 앱|켜진 지 몇 분` 을 적는다.
+    pub fn servers() -> Option<Seen> {
+        let text = fs::read_to_string(dir()?.join("servers")).ok()?;
+        let mut servers = vec![];
+        for (i, line) in text.lines().enumerate() {
+            let [ports, name, kind, by, minutes] = line.split('|').collect::<Vec<_>>()[..] else { continue };
+            let ports: Vec<u16> = ports.split(',').filter_map(|n| n.parse().ok()).collect();
+            servers.push(Server {
+                pid: i as u32,
+                born: 0,
+                link: (!kind.is_empty()).then(String::new),
+                ports,
+                name: name.into(),
+                kind: (!kind.is_empty()).then(|| &*kind.to_string().leak()),
+                by: match by {
+                    "" => By::Shell,
+                    "service" => By::Service,
+                    "docker" => By::Docker,
+                    app => By::App(app.into()),
+                },
+                age: minutes.parse::<u64>().unwrap_or(0) * 60,
+            });
+        }
+        Some(Seen { servers, hidden: 4 })
+    }
+    /// 진짜 휴지통 대신 `bin` 파일에 적힌 용량을 쓴다
+    pub fn bin() -> Option<u64> {
+        let text = fs::read_to_string(dir()?.join("bin")).unwrap_or_default();
+        Some(text.trim().parse().unwrap_or(0))
+    }
+    pub fn empty_bin() -> Option<bool> {
+        Some(fs::remove_file(dir()?.join("bin")).is_ok())
+    }
+    /// 페이징 파일의 크기와, 맡아 둔 메모리의 비율(%)
+    pub fn paging() -> Option<(u64, f64)> {
+        let text = fs::read_to_string(dir()?.join("paging")).ok()?;
+        let (size, promised) = text.trim().split_once(' ')?;
+        Some((size.parse().ok()?, promised.parse().ok()?))
+    }
+    pub fn free_space() -> Option<u64> {
+        fs::read_to_string(dir()?.join("free")).ok()?.trim().parse().ok()
     }
     /// 시험을 동시에 여러 개 돌릴 수 있게 한다
     pub fn many() -> bool {
@@ -178,6 +227,24 @@ mod on {
         None
     }
     pub fn key() -> Option<String> {
+        None
+    }
+    pub fn bin() -> Option<u64> {
+        None
+    }
+    pub fn empty_bin() -> Option<bool> {
+        None
+    }
+    pub fn paging() -> Option<(u64, f64)> {
+        None
+    }
+    pub fn free_space() -> Option<u64> {
+        None
+    }
+    pub fn may_see(_: u32) -> bool {
+        true
+    }
+    pub fn servers() -> Option<crate::servers::Seen> {
         None
     }
     pub fn many() -> bool {

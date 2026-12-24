@@ -56,7 +56,12 @@ impl App {
             Ctl::Minimize => rect(W - 88.0, 0.0, 44.0, 36.0),
             Ctl::Close => rect(W - 44.0, 0.0, 44.0, 36.0),
             Ctl::Power => rect(R - 92.0, 182.0, 92.0, 44.0),
+            Ctl::Records if self.sheet == Sheet::Settings => rect(R - 150.0, 232.0, 56.0, 24.0),
             Ctl::Records => rect(R - 92.0, 230.0, 92.0, 26.0),
+            Ctl::Servers => rect(R - 89.0, 232.0, 42.0, 24.0),
+            Ctl::Clean => rect(R - 42.0, 232.0, 42.0, 24.0),
+            Ctl::Visit(_) | Ctl::Halt(_) => self.servers_area(c),
+            Ctl::Sweep | Ctl::Pick(_) | Ctl::Tidy | Ctl::Startup | Ctl::Storage => self.clean_area(c),
             Ctl::Value(Field::Threshold) => rect(R - 152.0, level_y(self.s.rules.threshold as f32) - 16.0, 152.0, 32.0),
             Ctl::Value(Field::Every) => chip(CHIP_X, 0),
             Ctl::Value(Field::SlowAfter) => chip(CHIP_X, 1),
@@ -301,6 +306,8 @@ impl App {
                 }
                 Sheet::Records => self.draw_page(g),
                 Sheet::Looks => self.draw_looks(g),
+                Sheet::Servers => self.draw_servers(g),
+                Sheet::Clean => self.draw_clean(g),
             }
         }
         if let (true, None, Some(c)) = (self.ring, &self.edit, self.focus) {
@@ -390,21 +397,31 @@ impl App {
         let used = format!("{:.1}GB 중 {:.1}GB 사용 중", gb(self.mem.total), gb(self.mem.used));
         g.text(&used, rect(L, 217.0, 240.0, 20.0), Font::Label, Align::Left, soft);
         let cpu = self.cpu.percent.map_or("…".into(), |p| format!("{p:.0}%"));
-        let temp = self.temp.map_or("재는 중…".into(), |b| match gb(b) {
-            v if v < 0.95 => format!("{:.0}MB", v * 1024.0),
-            v => format!("{v:.1}GB"),
-        });
+        let temp = self.clean.survey.map_or("재는 중…".into(), |s| size(s.temp));
         g.text(&format!("CPU {cpu} · 임시 파일 {temp}"), rect(L, 236.0, 240.0, 20.0), Font::Label, Align::Left, soft);
 
-        let (a, open) = (self.area(Ctl::Records), self.sheet != Sheet::Settings);
-        let (words, d) = if open { ("돌아가기", -1.0) } else { ("앱 기록", 1.0) };
-        let w = g.width(words, Font::Label);
-        if self.hover == Some(Ctl::Records) {
-            g.fill(a, 13.0, alpha(ink, if self.down == Some(Ctl::Records) { 0.24 } else { 0.14 }));
+        if self.sheet != Sheet::Settings {
+            let (a, w) = (self.area(Ctl::Records), g.width("돌아가기", Font::Label));
+            if self.hover == Some(Ctl::Records) {
+                g.fill(a, 13.0, alpha(ink, self.glow(Ctl::Records)));
+            }
+            let (x, y) = a.mid();
+            g.text("돌아가기", rect(x - w / 2.0 + 6.0, a.y, w + 2.0, a.h), Font::Label, Align::Left, ink);
+            return chevron(g, (x - w / 2.0 - 4.0, y + 0.5), -1.0, ink);
         }
-        let (x, y) = a.mid();
-        g.text(words, rect(x - w / 2.0 - d * 6.0, a.y, w + 2.0, a.h), Font::Label, Align::Left, ink);
-        chevron(g, (x + d * (w / 2.0 + 4.0), y + 0.5), d, ink);
+        for (c, name) in [(Ctl::Records, "앱 기록"), (Ctl::Servers, "서버"), (Ctl::Clean, "정리")] {
+            g.fill(self.area(c), 12.0, alpha(ink, self.glow(c)));
+            g.text(name, self.area(c), Font::Label, Align::Center, ink);
+        }
+    }
+
+    /// 물 위에 놓인 단추의 바탕이 얼마나 진한지
+    fn glow(&self, c: Ctl) -> f32 {
+        match (self.hover == Some(c), self.down == Some(c)) {
+            (true, true) => 0.34,
+            (true, false) => 0.24,
+            _ => 0.14,
+        }
     }
 
     /// 기준선 오른쪽 손잡이. 위아래로 끌거나 눌러서 바꾼다.
@@ -674,6 +691,16 @@ impl App {
         let at = (a.x + 13.0 + (a.w - 26.0) * k, a.y + 13.0);
         g.shadow(rect(at.0 - 10.0, at.1 - 10.0, 20.0, 20.0), 10.0, 4.0, 0.18);
         g.dot(at, 10.0, WHITE);
+    }
+}
+
+/// 용량을 읽기 쉽게 적는다
+pub fn size(bytes: u64) -> String {
+    match bytes as f64 / (1u64 << 30) as f64 {
+        // 조금이라도 있으면 없다고 하지 않는다
+        v if v < 0.95 => format!("{:.0}MB", (v * 1024.0).max(if bytes > 0 { 1.0 } else { 0.0 })),
+        v if v < 99.95 => format!("{v:.1}GB"),
+        v => format!("{v:.0}GB"),
     }
 }
 

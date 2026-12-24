@@ -56,16 +56,31 @@ const NAMES: [(&str, &str); 8] = [
     ("mspcmanagerservice", "PC Manager"),
 ];
 
+/// 스스로는 앱이 아닌지
+pub fn helper(p: &Process) -> bool {
+    HELPERS.split_whitespace().any(|h| h == p.file)
+}
+
+/// `p` 를 켠 프로그램. 이미 꺼졌으면 없다.
+/// 켠 쪽이 꺼지면 그 번호를 나중에 켜진 다른 프로그램이 쓰고 있을 수 있어서 켜진 때도 견준다.
+pub fn parent<'a>(p: &Process, by: &HashMap<u32, &'a Process>) -> Option<&'a Process> {
+    by.get(&p.parent).copied().filter(|up| up.born <= p.born && up.pid != p.pid)
+}
+
+/// 사용자가 직접 켜거나 Windows 가 켠 것이 갈라져 나오는 뿌리인지
+pub fn root(p: &Process) -> bool {
+    ROOTS.contains(&p.file.as_str())
+}
+
 /// 누구의 몫인지
-enum Owner<'a> {
+pub enum Owner<'a> {
     App(&'a Process),
     Tools,
 }
 
 /// `p` 에서 켠 쪽으로 거슬러 올라가며 주인을 찾는다. 창을 띄운 가장 가까운 앱이 주인이고,
 /// 창이 없으면(트레이에만 있는 앱) 맨 처음 켜진 앱이 주인이다.
-fn owner<'a>(p: &'a Process, by: &HashMap<u32, &'a Process>, windowed: &HashSet<u32>) -> Owner<'a> {
-    let helper = |p: &Process| HELPERS.split_whitespace().any(|h| h == p.file);
+pub fn owner<'a>(p: &'a Process, by: &HashMap<u32, &'a Process>, windowed: &HashSet<u32>) -> Owner<'a> {
     let (mut now, mut first) = (p, None);
     for _ in 0..64 {
         if !helper(now) {
@@ -74,9 +89,8 @@ fn owner<'a>(p: &'a Process, by: &HashMap<u32, &'a Process>, windowed: &HashSet<
             }
             first = Some(now);
         }
-        match by.get(&now.parent) {
-            // 켠 쪽이 이미 꺼졌으면 그 번호를 나중에 켜진 다른 프로그램이 쓰고 있을 수 있다
-            Some(up) if up.born <= now.born && up.pid != now.pid && !ROOTS.contains(&up.file.as_str()) => now = up,
+        match parent(now, by) {
+            Some(up) if !root(up) => now = up,
             _ => break,
         }
     }
@@ -106,7 +120,8 @@ impl Names {
         names
     }
 
-    fn name(&mut self, p: &Process, windowed: bool) -> String {
+    /// 앱 하나의 이름
+    pub fn name(&mut self, p: &Process, windowed: bool) -> String {
         let file = p.file.as_str();
         // 바탕화면과 작업 표시줄도 탐색기가 그린다. 폴더 창이 있을 때만 앱으로 본다.
         if PARTS.contains(&file) || (file == "explorer" && !windowed) {
