@@ -75,6 +75,10 @@ mod on {
     pub fn server() -> Option<u16> {
         fs::read_to_string(dir()?.join("server")).ok()?.trim().parse().ok()
     }
+    /// 진짜 열쇠 없이도 서명해 볼 수 있게, `key` 파일에 적힌 공개 열쇠로 한 서명도 받아들인다
+    pub fn key() -> Option<String> {
+        fs::read_to_string(dir()?.join("key")).ok().map(|s| s.trim().to_string())
+    }
     /// 시험을 동시에 여러 개 돌릴 수 있게 한다
     pub fn many() -> bool {
         dir().is_some()
@@ -171,6 +175,9 @@ mod on {
         None
     }
     pub fn server() -> Option<u16> {
+        None
+    }
+    pub fn key() -> Option<String> {
         None
     }
     pub fn many() -> bool {

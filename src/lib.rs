@@ -11,6 +11,7 @@ mod record;
 mod remove;
 mod rules;
 mod settings;
+mod signature;
 mod sys;
 mod tray;
 mod ui;
