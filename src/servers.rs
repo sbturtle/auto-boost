@@ -164,18 +164,36 @@ fn kind(p: &Process, command: &str) -> Option<(&'static str, Shape)> {
     Some(clue.map_or((name, shape), |c| (c.1, c.2)))
 }
 
-/// 따옴표로 묶은 것은 한 낱말로 본다
+/// 명령을 켜진 프로그램이 받는 것과 똑같이 낱말로 나눈다(Microsoft C 의 규칙). 빈 낱말도 남긴다.
+/// 다르게 나누면 서버에 넘긴 값의 일부를 파일로 잘못 볼 수 있다.
 fn words(command: &str) -> Vec<String> {
-    let (mut all, mut now, mut quoted) = (vec![], String::new(), false);
-    for c in command.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => all.push(std::mem::take(&mut now)),
-            c => now.push(c),
+    let gap = |c: &char| [' ', '\t'].contains(c);
+    let (mut rest, mut all) = (command.chars().peekable(), vec![]);
+    while rest.peek().is_some() {
+        // 맨 앞은 프로그램의 경로라 `\` 를 있는 그대로 본다
+        let program = all.is_empty();
+        let (mut word, mut quoted) = (String::new(), false);
+        while let Some(c) = rest.next_if(|c| quoted || !gap(c)) {
+            match c {
+                '\\' if !program => {
+                    let mut count = 1;
+                    while rest.next_if_eq(&'\\').is_some() {
+                        count += 1;
+                    }
+                    let special = rest.peek() == Some(&'"');
+                    word.extend(std::iter::repeat_n('\\', if special { count / 2 } else { count }));
+                    if special && count % 2 == 1 {
+                        word.extend(rest.next());
+                    }
+                }
+                '"' if !program && quoted && rest.next_if_eq(&'"').is_some() => word.push('"'),
+                '"' => quoted = !quoted,
+                c => word.push(c),
+            }
         }
+        all.push(word);
+        while rest.next_if(gap).is_some() {}
     }
-    all.push(now);
-    all.retain(|w| !w.is_empty());
     all
 }
 
@@ -250,7 +268,8 @@ const RUNNERS: [Runner; 8] = [
 /// 모르는 옵션이 나오면 그 뒤가 무엇인지도 알 수 없으므로 그만둔다. 명령에 바로 적은 코드(`--eval` 등)도 그렇게 걸러진다.
 fn script<'a>(words: &'a [String], exists: &dyn Fn(&Path) -> bool) -> Option<&'a str> {
     let has = |list: &str, w: &str| {
-        list.split(' ').any(|known| known.strip_suffix('*').map_or(known == w, |start| w.starts_with(start)))
+        let same = |known: &str| known.strip_suffix('*').map_or(known == w, |start| w.starts_with(start));
+        !w.is_empty() && list.split(' ').any(same)
     };
     let mut args = words.iter().map(String::as_str).peekable();
     let name = Path::new(args.next()?).file_stem()?.to_string_lossy().to_lowercase();
@@ -285,11 +304,7 @@ fn title(
     if let Some(f) = folder.filter(|f| own(f)) {
         return project(f);
     }
-    // 따옴표가 이렇게 겹치면 낱말을 잘못 나눌 수 있고, 그러면 서버에 넘긴 값을 파일로 잘못 볼 수 있다
-    if command.contains(r#"\""#) || command.contains(r#""""#) {
-        return None;
-    }
-    let words = words(&command.replace('/', "\\"));
+    let words: Vec<String> = words(command).iter().map(|w| w.replace('/', "\\")).collect();
     let file = script(&words, exists)?;
     if let Some((up, _)) = file.split_once(r"\node_modules\").filter(|w| own(w.0)) {
         return project(up);
@@ -553,6 +568,41 @@ mod tests {
     }
 
     #[test]
+    fn 명령을_프로그램이_받는_대로_나눈다() {
+        for (command, want) in [
+            ("", vec![]),
+            (r#""C:\a b\"x y"#, vec![r"C:\a b\x", "y"]),
+            ("a  b\t c ", vec!["a", "b", "c"]),
+            ("a b\u{a0}c d\ne", vec!["a", "b\u{a0}c", "d\ne"]),
+            (r#"a "" "b c"d"#, vec!["a", "", "b cd"]),
+            (r#"a b\c\\"d e\\" f\"g"#, vec!["a", r"b\c\d e\", r#"f"g"#]),
+            (r#"a "b""c d" "e"" f"#, vec!["a", r#"b"c d"#, r#"e" f"#]),
+        ] {
+            assert_eq!(words(command), want, "{command}");
+        }
+    }
+
+    /// 진짜 프로그램이 받는 낱말과 견준다: cargo test 견주기 -- --ignored
+    #[test]
+    #[ignore]
+    fn 나눈_낱말을_진짜와_견주기() {
+        use std::os::windows::process::CommandExt;
+        let mut seed = 7u32;
+        for _ in 0..300 {
+            let raw: String = (0..14)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    [' ', '\t', '"', '"', '\\', '\\', 'a', '\u{a0}'][(seed >> 16) as usize % 8]
+                })
+                .collect();
+            let code = "import sys;sys.stdout.buffer.write('|'.join(['x']+sys.argv[1:]).encode())";
+            let out = std::process::Command::new("python").args(["-c", code]).raw_arg(&raw).output().unwrap();
+            let mine: Vec<String> = words(&format!("x {raw}"));
+            assert_eq!(mine.join("|"), String::from_utf8(out.stdout).unwrap(), "{raw:?}");
+        }
+    }
+
+    #[test]
     fn 프로젝트_이름을_찾는다() {
         let theirs = [r"c:\windows".to_string(), r"c:\program files".into(), r"c:\users\me\appdata".into()];
         let of = |folder: Option<&str>, command: &str| {
@@ -584,6 +634,10 @@ mod tests {
             r"java -Xmx1g -cp C:\lib\a.jar -Dkey=1 -jar C:\work\serve.js",
             r#""C:\Program Files\deno\deno.exe" run --allow-net=:80 C:\work\serve.js"#,
             "bun C:/work/serve.js",
+            r#"node C:\work\serve.js "" "a\"" C:\work\x.js"#,
+            r#"node -r "" C:\work\serve.js C:\work\x.js"#,
+            r#"node -r "a\" C:\work\x.js" "C:\work\serve.js""#,
+            r#"node -r "a"" C:\work\x.js" C:\work\serve.js"#,
             r"node --inspect --inspect-port=9230 C:\work\serve.js",
             r"node --inspect-port 9230 C:\work\serve.js",
             r"python -u -X dev C:\work\serve.js",
@@ -607,8 +661,10 @@ mod tests {
             r"node --eval=1 C:\work\x.js",
             r"node -pe 1 C:\work\x.js",
             r"node --print=1 C:\work\x.js",
-            r#"node -r "" C:\work\serve.js C:\work\x.js"#,
-            r#"node -r "a\" C:\work\serve.js" C:\work\x.js"#,
+            r#"node "" C:\work\x.js"#,
+            "java -Dpassword=a\u{a0}C:\\work\\x.js",
+            "java -Dpassword=a\nC:\\work\\x.js",
+            r#"java -Dpassword="a\" C:\work\x.js" -jar"#,
             r"java -jar -Dapp.jar C:\work\x.js",
             r"java -jar -cp C:\work\a.jar C:\work\x.js",
             r"node - C:\work\x.js",
