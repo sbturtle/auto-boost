@@ -4,18 +4,14 @@ use super::{find, remove, Found};
 use crate::gfx::{alpha, mix, rect, rgb, Align, Buffer, Font, Gfx, Rect};
 use crate::hooks;
 use crate::pet::{self, Look, Pet};
-use crate::tray::icon;
-use crate::ui::{self, match_theme, monitor_at, Theme, WHITE};
+use crate::ui::{self, match_theme, Theme, WHITE};
+use crate::win::{self, Cursor, Message};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
-use windows::core::{w, Result};
+use windows::core::Result;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR};
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -105,7 +101,7 @@ impl App {
     }
 
     fn redraw(&self) {
-        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        win::redraw(self.hwnd, None);
     }
 
     fn asks(&self) -> bool {
@@ -137,11 +133,11 @@ impl App {
         (self.step, self.focus) = (Step::Busy, None);
         let (to, from) = channel();
         self.done = Some(from);
-        let (places, hwnd) = (self.places.clone(), self.hwnd.0 as isize);
+        let (places, tell) = (self.places.clone(), win::bell(self.hwnd, WM_APP_DONE));
         std::thread::spawn(move || {
             let closed = remove(&places);
             let _ = to.send((closed, find(&places)));
-            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_APP_DONE, WPARAM(0), LPARAM(0)) };
+            tell();
         });
         self.redraw();
         false
@@ -275,61 +271,44 @@ impl App {
     }
 
     fn paint(&mut self) {
-        let mut ps = PAINTSTRUCT::default();
-        let dc = unsafe { BeginPaint(self.hwnd, &mut ps) };
-        if self.gfx.is_none() {
-            self.gfx = Gfx::new().ok();
-        }
-        if let Some(g) = self.gfx.take() {
+        win::paint(self.hwnd, |dc, _| {
+            let Some(g) = self.gfx.take().or_else(|| Gfx::new().ok()) else { return };
             let mut buffer = self.buffer.take();
             let (w, h) = size(self.dpi);
             let all = RECT { left: 0, top: 0, right: w, bottom: h };
             let drawn = g.paint(dc, &mut buffer, (all, (w, h)), self.dpi, |g| self.draw(g));
             (self.gfx, self.buffer) = (drawn.is_ok().then_some(g), buffer);
             hooks::areas(|| [Ctl::Close, Ctl::Remove].map(|c| (format!("{c:?}"), self.area(c))).to_vec());
-        }
-        let _ = unsafe { EndPaint(self.hwnd, &ps) };
+        });
     }
 }
 
 // ---------------------------------------------------------------- 창
 
 pub fn run() -> Result<()> {
-    unsafe {
-        let me: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("AutoBoostUninstallWindow");
-        RegisterClassExW(&WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(window),
-            hInstance: me,
-            hIcon: icon(1, GetSystemMetrics(SM_CXICON)),
-            hIconSm: icon(1, GetSystemMetrics(SM_CXSMICON)),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: class,
-            ..Default::default()
-        });
-        let mut at = POINT::default();
-        let _ = GetCursorPos(&mut at);
-        let area = ui::screen(monitor_at(at.x, at.y)).1;
-        // 띄울 화면에 먼저 만들어야 그 화면의 배율을 알 수 있다
-        let name = w!("자동 부스트 지우기");
-        let none = WINDOW_EX_STYLE(0);
-        let hwnd =
-            CreateWindowExW(none, class, name, STYLE, area.left, area.top, 100, 100, None, None, Some(me), None)?;
-        let (dpi, (w, h)) = fit(hwnd, hooks::dpi().unwrap_or_else(|| GetDpiForWindow(hwnd)), &area);
-        let (x, y) = ((area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2);
-        let _ = SetWindowPos(hwnd, None, x, y.max(area.top), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        let new = App::new(hwnd, dpi);
-        APP.with(|a| *a.borrow_mut() = Some(new));
-        match_caption(hwnd);
-        let _ = ShowWindow(hwnd, if hooks::many() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
-
-        let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
-            DispatchMessageW(&m);
-        }
-        APP.with(|a| a.borrow_mut().take());
-    }
+    const CLASS: &str = "AutoBoostUninstallWindow";
+    win::register::<Uninstall>(CLASS, WNDCLASS_STYLES(0), Cursor::Arrow, true)?;
+    let (x, y) = win::mouse();
+    let area = ui::screen(win::monitor_at(x, y)).1;
+    // 띄울 화면에 먼저 만들어야 그 화면의 배율을 알 수 있다
+    let hwnd = win::create(win::New {
+        class: CLASS,
+        title: "자동 부스트 지우기",
+        style: STYLE,
+        extra: WINDOW_EX_STYLE(0),
+        at: (area.left, area.top),
+        size: (100, 100),
+        owner: None,
+    })?;
+    let (dpi, (w, h)) = fit(hwnd, hooks::dpi().unwrap_or_else(|| win::dpi_of(hwnd)), &area);
+    let (x, y) = ((area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2);
+    win::place(hwnd, (x, y.max(area.top)), Some((w, h)));
+    let new = App::new(hwnd, dpi);
+    APP.with(|a| *a.borrow_mut() = Some(new));
+    match_caption(hwnd);
+    win::show(hwnd, if hooks::many() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
+    win::run();
+    APP.with(|a| a.borrow_mut().take());
     Ok(())
 }
 
@@ -341,10 +320,8 @@ fn size(dpi: u32) -> (i32, i32) {
 
 /// 그릴 배율과, 제목 줄까지 더한 창의 크기. 배율이 커서 창이 화면보다 길어지면 다 보이는 만큼만 키운다.
 fn fit(hwnd: HWND, dpi: u32, area: &RECT) -> (u32, (i32, i32)) {
-    let mut r = RECT::default();
     // 제목 줄은 Windows가 그리므로 화면의 진짜 배율을 따른다
-    let _ = unsafe { AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), GetDpiForWindow(hwnd)) };
-    let (across, down) = (r.right - r.left, r.bottom - r.top);
+    let (across, down) = win::frame_size(hwnd, STYLE);
     let dpi = dpi.min(((area.bottom - area.top - down) as f32 * 96.0 / H) as u32);
     let (w, h) = size(dpi);
     (dpi, (w + across, h + down))
@@ -355,19 +332,27 @@ fn match_caption(hwnd: HWND) {
     match_theme(hwnd);
     let Some(c) = app(|a| a.theme.sheet) else { return };
     let part = |v: f32, at: u32| ((v * 255.0).round() as u32) << at;
-    let color = COLORREF(part(c.r, 0) | part(c.g, 8) | part(c.b, 16));
-    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &color as *const _ as _, 4) };
+    win::caption_color(hwnd, COLORREF(part(c.r, 0) | part(c.g, 8) | part(c.b, 16)));
 }
 
-extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+struct Uninstall;
+
+impl win::Answer for Uninstall {
+    fn answer(m: &Message) -> Option<LRESULT> {
+        window(m)
+    }
+}
+
+fn window(m: &Message) -> Option<LRESULT> {
+    let (hwnd, w, l) = (m.hwnd, m.w, m.l);
     let at = |a: &App| {
         let ((x, y), z) = (ui::point(l), a.dpi as f32 / 96.0);
         (x as f32 / z, y as f32 / z)
     };
     let mut close = false;
-    let handled = match msg {
+    let handled = match m.id {
         WM_PAINT => app(|a| a.paint()).is_some(),
-        WM_ERASEBKGND => return LRESULT(1),
+        WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_MOUSEMOVE => app(|a| {
             ui::track_leave(hwnd);
             let now = a.hit(at(a));
@@ -418,11 +403,11 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             true
         }
         WM_DPICHANGED => {
-            let r = unsafe { *(l.0 as *const RECT) };
-            let area = ui::screen(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }).1;
-            let (dpi, (w, h)) = fit(hwnd, (w.0 & 0xFFFF) as u32, &area);
+            let r = m.advised()?;
+            let area = ui::screen(win::monitor_under(&r)).1;
+            let (dpi, size) = fit(hwnd, (w.0 & 0xFFFF) as u32, &area);
             app(|a| a.dpi = dpi);
-            let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+            win::place(hwnd, (r.left, r.top), Some(size));
             app(|a| a.redraw());
             true
         }
@@ -435,17 +420,13 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             false
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            win::quit();
             true
         }
         _ => false,
     };
     if close {
-        let _ = unsafe { DestroyWindow(hwnd) };
+        win::destroy(hwnd);
     }
-    if handled {
-        LRESULT(0)
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, w, l) }
-    }
+    handled.then_some(LRESULT(0))
 }

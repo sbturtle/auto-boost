@@ -4,7 +4,7 @@
 //! - `PcManager`: Microsoft PC Manager 의 「부스트」 버튼을 대신 누른다. 버튼을 누르는 순간
 //!   PC Manager 가 앞으로 나오려 하므로, 쓰던 창으로 바로 되돌린다.
 
-use crate::{hooks, sys};
+use crate::{hooks, process, sys, win};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -75,7 +75,7 @@ fn trim() {
     unsafe {
         let me = GetCurrentProcessId();
         // 지금 쓰고 있는 프로그램은 버벅이지 않게 그대로 둔다(같은 실행 파일의 프로세스 전부)
-        let front = sys::image_path(sys::window_pid(GetForegroundWindow()));
+        let front = process::image_path(win::pid_of(win::front()));
         for pid in processes() {
             if pid == 0 || pid == me {
                 continue;
@@ -83,7 +83,7 @@ fn trim() {
             let Ok(h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
                 continue;
             };
-            if working_set(h) >= MIN_WORKING_SET && (front.is_none() || sys::image_path(pid) != front) {
+            if working_set(h) >= MIN_WORKING_SET && (front.is_none() || process::image_path(pid) != front) {
                 let _ = K32EmptyWorkingSet(h);
             }
             let _ = CloseHandle(h);
@@ -229,7 +229,7 @@ fn manager_window() -> Option<HWND> {
 }
 
 fn is_image(h: HWND, names: &[&str]) -> bool {
-    sys::image_path(sys::window_pid(h)).is_some_and(|p| names.iter().any(|n| p.ends_with(n)))
+    process::image_path(win::pid_of(h)).is_some_and(|p| names.iter().any(|n| p.ends_with(n)))
 }
 
 /// 살아 있는 동안 PC Manager 가 앞으로 나오면 쓰던 창으로 곧바로 되돌린다.

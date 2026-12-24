@@ -6,7 +6,6 @@ use super::*;
 use crate::gfx::{alpha, mix, rect, rgb, Align, Font, Gfx, Rect};
 use crate::pet::{self, Look};
 use crate::picture;
-use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 
 const L: f32 = 24.0;
 const R: f32 = W - 24.0;
@@ -122,7 +121,7 @@ impl App {
 
     /// 고르는 창은 상태를 놓은 뒤에 띄운다
     fn ask(&self, what: Ask) {
-        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_APP_ASK, WPARAM(what as usize), LPARAM(0)) };
+        win::post(self.hwnd, WM_APP_ASK, what as usize);
     }
 
     // --- 그리기 ---
@@ -279,13 +278,5 @@ pub fn palette() -> [COLORREF; 16] {
 
 /// 창에서 더한 내 색은 `palette`에 남는다
 fn choose_tint(hwnd: HWND, now: u32, palette: &mut [COLORREF; 16]) -> Option<u32> {
-    let mut ask = CHOOSECOLORW {
-        lStructSize: size_of::<CHOOSECOLORW>() as u32,
-        hwndOwner: hwnd,
-        rgbResult: COLORREF(swap(now)),
-        lpCustColors: palette.as_mut_ptr(),
-        Flags: CC_RGBINIT | CC_FULLOPEN,
-        ..Default::default()
-    };
-    unsafe { ChooseColorW(&mut ask) }.as_bool().then(|| swap(ask.rgbResult.0))
+    win::pick_color(hwnd, COLORREF(swap(now)), palette).map(|c| swap(c.0))
 }

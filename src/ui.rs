@@ -17,8 +17,9 @@ use crate::record::{self, By, Recorder};
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
 use crate::settings::{Settings, WIDGET_SIZE};
 use crate::sys::{self, Cpu, Memory};
-use crate::tray::{icon, Tray};
+use crate::tray::Tray;
 use crate::update::{self, Found, Version};
+use crate::win::{self, Cursor, Message};
 use looks::TINT_COUNT;
 use page::Page;
 use std::cell::RefCell;
@@ -27,22 +28,17 @@ use std::time::{Duration, Instant};
 use view::{pop_at, H, PERCENT, TANK_END, W};
 use water::{near, Stir, Water};
 use widget::{beside, overlap, Widget};
-use windows::core::{w, Result, BOOL, HSTRING, PCWSTR};
+use windows::core::Result;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub use view::{Theme, WHITE};
-pub use widget::monitor_at;
 
-pub const CLASS: PCWSTR = w!("AutoBoostWindow");
+pub const CLASS: &str = "AutoBoostWindow";
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_NEWS: u32 = WM_APP + 3;
@@ -326,25 +322,24 @@ impl App {
     }
 
     fn timer(&self, id: usize, ms: u32) {
-        unsafe { SetTimer(Some(self.hwnd), id, ms, None) };
+        win::timer(self.hwnd, id, ms);
     }
 
     fn stop_timer(&self, id: usize) {
-        let _ = unsafe { KillTimer(Some(self.hwnd), id) };
+        win::stop_timer(self.hwnd, id);
     }
 
     fn redraw(&self) {
-        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        win::redraw(self.hwnd, None);
     }
 
     /// 창의 `top` 부터 `bottom` 까지만 다시 그린다
     fn redraw_rows(&self, top: f32, bottom: f32) {
         let z = self.dpi as f32 / 96.0;
-        let mut r = RECT::default();
-        let _ = unsafe { GetClientRect(self.hwnd, &mut r) };
+        let mut r = win::inside(self.hwnd);
         r.top = ((top * z).floor() as i32).max(0);
         r.bottom = r.bottom.min((bottom * z).ceil() as i32);
-        let _ = unsafe { InvalidateRect(Some(self.hwnd), Some(&r), false) };
+        win::redraw(self.hwnd, Some(&r));
     }
 
     fn switches(&self) -> [bool; 7] {
@@ -354,7 +349,7 @@ impl App {
     }
 
     fn open(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+        win::visible(self.hwnd)
     }
 
     /// 창이나 위젯이 보이는 동안에만 1초마다 다시 잰다
@@ -508,10 +503,10 @@ impl App {
 
     /// 오래 걸리는 일을 다른 스레드에서 하고, 끝나면 창에 알린다
     fn behind(&self, work: impl FnOnce() -> News + Send + 'static) {
-        let (to, hwnd) = (self.news.0.clone(), self.hwnd.0 as isize);
+        let (to, tell) = (self.news.0.clone(), win::bell(self.hwnd, WM_APP_NEWS));
         std::thread::spawn(move || {
             let _ = to.send(work());
-            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_APP_NEWS, WPARAM(0), LPARAM(0)) };
+            tell();
         });
     }
 
@@ -551,7 +546,7 @@ impl App {
     fn measure(&mut self) {
         self.mem = sys::memory();
         // 위젯만 떠 있을 때는 3초마다 잰다. 구석에서 숫자가 1초마다 바뀌면 눈에 거슬린다.
-        let away = !self.open() || unsafe { IsIconic(self.hwnd) }.as_bool();
+        let away = !self.open() || win::iconic(self.hwnd);
         let calm = away && self.cpu.percent.is_some();
         self.cpu.measure(if calm { 2_800 } else { 800 });
         self.look_again();
@@ -587,7 +582,7 @@ impl App {
 
     /// 창을 쓰고 있는지. Windows 가 창을 앞으로 보내 주지 않을 때도 있어서 신호만 믿지 않고 직접 확인한다.
     fn in_front(&self) -> bool {
-        hooks::front().unwrap_or_else(|| unsafe { GetForegroundWindow() } == self.hwnd)
+        hooks::front().unwrap_or_else(|| win::front() == self.hwnd)
     }
 
     /// 움직임 없이 제자리에 둔다
@@ -610,16 +605,7 @@ impl App {
 
     /// 바뀐 값까지 부드럽게 움직이기 시작한다
     fn animate(&mut self) {
-        let mut allowed = BOOL(1);
-        let _ = unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some(&mut allowed as *mut _ as _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        };
-        if !allowed.as_bool() || hooks::still() || !(self.open() || self.widget.shown) {
+        if !win::animations() || hooks::still() || !(self.open() || self.widget.shown) {
             self.rest();
             self.refresh_widget(false);
         } else if self.last_frame.is_none() {
@@ -709,12 +695,12 @@ impl App {
         self.in_tank(y) && self.edit.is_none() && self.hit(x, y).is_none()
     }
 
-    fn cursor(&self, x: f32, y: f32) -> PCWSTR {
+    fn cursor(&self, x: f32, y: f32) -> Cursor {
         match self.hit(x, y) {
-            _ if self.drag.as_ref().is_some_and(|d| d.moved) => IDC_SIZENS,
-            Some(Ctl::Value(Field::Threshold)) => IDC_SIZENS,
-            Some(Ctl::Minimize | Ctl::Close | Ctl::Entry) | None => IDC_ARROW,
-            Some(_) => IDC_HAND,
+            _ if self.drag.as_ref().is_some_and(|d| d.moved) => Cursor::UpDown,
+            Some(Ctl::Value(Field::Threshold)) => Cursor::UpDown,
+            Some(Ctl::Minimize | Ctl::Close | Ctl::Entry) | None => Cursor::Arrow,
+            Some(_) => Cursor::Hand,
         }
     }
 
@@ -807,7 +793,7 @@ impl App {
                 }
             }
         }
-        unsafe { SetCapture(self.hwnd) };
+        win::capture(self.hwnd);
         self.redraw();
     }
 
@@ -881,7 +867,7 @@ impl App {
 
     /// 창을 닫아야 하면 true. 창을 숨기면 창 함수가 다시 불리므로 상태를 놓은 뒤에 처리한다.
     fn key(&mut self, vk: VIRTUAL_KEY) -> bool {
-        let shift = hooks::shift().unwrap_or_else(|| unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+        let shift = hooks::shift().unwrap_or_else(win::shift);
         match vk {
             VK_TAB => {
                 self.commit();
@@ -946,88 +932,56 @@ impl App {
     // --- 그리기 ---
 
     fn paint(&mut self) {
-        unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(self.hwnd, &mut ps);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(self.hwnd, &mut rc);
-            if let (Some(g), true) = (self.gfx.take().or_else(|| Gfx::new().ok()), rc.right > 0) {
-                let mut b = self.buffer.take();
-                let done = g.paint(dc, &mut b, (ps.rcPaint, (rc.right, rc.bottom)), self.dpi, |g| self.draw(g));
-                if let Err(e) = &done {
-                    hooks::log(&format!("paint {e:?}"));
-                }
-                // 실패하면 버리고 다음에 새로 만든다
-                self.gfx = done.is_ok().then_some(g);
-                self.buffer = b;
-                hooks::areas(|| {
-                    let all = [Ctl::Minus, Ctl::Plus, Ctl::Entry, Ctl::Minimize, Ctl::Close].into_iter().chain(FOCUS);
-                    all.map(|c| (format!("{c:?}"), self.area(c))).collect()
-                });
+        let room = win::inside(self.hwnd);
+        win::paint(self.hwnd, |dc, dirty| {
+            let (Some(g), true) = (self.gfx.take().or_else(|| Gfx::new().ok()), room.right > 0) else { return };
+            let mut b = self.buffer.take();
+            let done = g.paint(dc, &mut b, (dirty, (room.right, room.bottom)), self.dpi, |g| self.draw(g));
+            if let Err(e) = &done {
+                hooks::log(&format!("paint {e:?}"));
             }
-            let _ = EndPaint(self.hwnd, &ps);
-        }
+            // 실패하면 버리고 다음에 새로 만든다
+            self.gfx = done.is_ok().then_some(g);
+            self.buffer = b;
+            hooks::areas(|| {
+                let all = [Ctl::Minus, Ctl::Plus, Ctl::Entry, Ctl::Minimize, Ctl::Close].into_iter().chain(FOCUS);
+                all.map(|c| (format!("{c:?}"), self.area(c))).collect()
+            });
+        });
     }
 }
 
 // ---------------------------------------------------------------- 창
 
 pub fn run(in_tray: bool, stopped_at: Option<String>) -> Result<()> {
-    unsafe {
-        let me: HINSTANCE = GetModuleHandleW(None)?.into();
-        RegisterClassExW(&WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(window),
-            hInstance: me,
-            hIcon: icon(1, GetSystemMetrics(SM_CXICON)),
-            hIconSm: icon(1, GetSystemMetrics(SM_CXSMICON)),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: CLASS,
-            ..Default::default()
-        });
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            CLASS,
-            w!("자동 부스트"),
-            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            W as i32,
-            H as i32,
-            None,
-            None,
-            Some(me),
-            None,
-        )?;
-        // 숫자만 받으므로 한글 입력기를 붙이지 않는다
-        ImmAssociateContext(hwnd, HIMC::default());
-        // 제목 줄까지 직접 그린다. 그림자와 둥근 모서리만 Windows 에 맡긴다.
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyBottomHeight: 1, ..Default::default() });
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND as *const _ as _, 4);
-        let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
-        let new = App::new(hwnd, Widget::new(me)?, dpi_of(hwnd), stopped_at);
-        APP.with(|a| *a.borrow_mut() = Some(new));
-        match_theme(hwnd);
-        if !in_tray {
-            show(hwnd, false);
-        }
-
-        let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-        // 창이 사라졌으니 남은 상태도 정리한다
-        APP.with(|a| a.borrow_mut().take());
+    win::register::<Main>(CLASS, WNDCLASS_STYLES(0), Cursor::Arrow, true)?;
+    let hwnd = win::create(win::New {
+        class: CLASS,
+        title: "자동 부스트",
+        style: WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        extra: WINDOW_EX_STYLE(0),
+        at: (CW_USEDEFAULT, CW_USEDEFAULT),
+        size: (W as i32, H as i32),
+        owner: None,
+    })?;
+    win::no_ime(hwnd); // 숫자만 받는다
+    win::frameless(hwnd);
+    let new = App::new(hwnd, Widget::new()?, dpi_of(hwnd), stopped_at);
+    APP.with(|a| *a.borrow_mut() = Some(new));
+    match_theme(hwnd);
+    if !in_tray {
+        show(hwnd, false);
     }
+    win::run();
+    // 창이 사라졌으니 남은 상태도 정리한다
+    APP.with(|a| a.borrow_mut().take());
     Ok(())
 }
 
 fn dpi_of(hwnd: HWND) -> u32 {
-    hooks::dpi().unwrap_or_else(|| unsafe {
-        let area = screen(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)).1;
-        fit(GetDpiForWindow(hwnd), area.bottom - area.top)
+    hooks::dpi().unwrap_or_else(|| {
+        let area = screen(win::monitor_of(hwnd)).1;
+        fit(win::dpi_of(hwnd), area.bottom - area.top)
     })
 }
 
@@ -1038,41 +992,31 @@ fn fit(dpi: u32, height: i32) -> u32 {
 
 /// 화면 전체와, 거기서 작업 표시줄을 뺀 곳
 pub fn screen(m: HMONITOR) -> (RECT, RECT) {
-    if let Some(fake) = hooks::screen() {
-        return (fake, fake);
-    }
-    let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = unsafe { GetMonitorInfoW(m, &mut i) };
-    (i.rcMonitor, i.rcWork)
+    hooks::screen().map_or_else(|| win::areas(m), |fake| (fake, fake))
 }
 
 /// 창 테두리도 밝은·어두운 테마에 맞춘다
 pub fn match_theme(hwnd: HWND) {
-    let dark = BOOL::from(sys::dark_mode());
-    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4) };
+    win::dark_frame(hwnd, sys::dark_mode());
 }
 
 /// 창을 그 화면의 배율에 맞춰 옮긴다. `at` 은 창 크기, 화면, 띄우는 간격을 받아 자리를 정한다.
 fn move_to(hwnd: HWND, m: HMONITOR, at: impl FnOnce((i32, i32), &RECT, i32) -> (i32, i32)) {
     let area = screen(m).1;
-    unsafe {
-        if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != m {
-            // 먼저 그 화면으로 옮겨야 배율을 알 수 있다
-            let _ = SetWindowPos(hwnd, None, area.left, area.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        let dpi = dpi_of(hwnd);
-        app(|a| a.dpi = dpi);
-        let (w, h) = size(dpi);
-        let (x, y) = at((w, h), &area, 12 * dpi as i32 / 96);
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        app(|a| a.placed = Some((x, y)));
+    if win::monitor_of(hwnd) != m {
+        // 먼저 그 화면으로 옮겨야 배율을 알 수 있다
+        win::place(hwnd, (area.left, area.top), None);
     }
+    let dpi = dpi_of(hwnd);
+    app(|a| a.dpi = dpi);
+    let (w, h) = size(dpi);
+    let (x, y) = at((w, h), &area, 12 * dpi as i32 / 96);
+    win::place(hwnd, (x, y), Some((w, h)));
+    app(|a| a.placed = Some((x, y)));
 }
 
 fn rect_of(hwnd: HWND) -> RECT {
-    let mut r = RECT::default();
-    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
-    r
+    win::rect_of(hwnd).unwrap_or_default()
 }
 
 /// 창이 위젯에 가리면 위젯 옆으로 옮긴다. 위젯에서 연 창(`follow`)은 가리지 않아도 옆으로 온다.
@@ -1093,51 +1037,45 @@ fn show(hwnd: HWND, from_widget: bool) {
     if app(|a| a.update == Update::Switching) != Some(false) {
         return;
     }
-    unsafe {
-        let was_open = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
-        let (now, placed) = (rect_of(hwnd), app(|a| a.placed).flatten());
-        let follow = from_widget && !was_open && placed.is_none_or(|at| at == (now.left, now.top));
-        if placed.is_none() {
-            let mut at = POINT::default();
-            let _ = GetCursorPos(&mut at);
-            move_to(hwnd, monitor_at(at.x, at.y), |(w, h), area, gap| {
-                (area.right - w - gap, (area.bottom - h - gap).max(area.top))
-            });
-        }
-        app(|a| {
-            a.mem = sys::memory();
-            a.cpu.measure(800);
-            a.weigh_temp();
-            a.autostart = sys::autostart();
-            if !was_open {
-                // 열 때마다 바닥에서부터 물이 차오른다
-                a.knobs = a.switches().map(|on| on as u8 as f32);
-                a.water.refill();
-            }
-        });
-        // 다 그린 뒤에 보여서 흰 화면이 번쩍이지 않게 한다
-        let cover = |on: bool| {
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &BOOL::from(on) as *const _ as _, 4);
-        };
-        cover(!was_open);
-        let shy = hooks::many(); // 시험하는 동안 사용자가 쓰던 창을 뒤로 보내지 않는다
-        let how = if shy { SW_SHOWNA } else { SW_SHOW };
-        let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { how });
-        make_room(hwnd, follow);
-        let _ = UpdateWindow(hwnd);
-        cover(false);
-        if !shy {
-            let _ = SetForegroundWindow(hwnd);
-        }
-        app(|a| {
-            a.pulse();
-            a.animate();
+    let was_open = win::visible(hwnd) && !win::iconic(hwnd);
+    let (now, placed) = (rect_of(hwnd), app(|a| a.placed).flatten());
+    let follow = from_widget && !was_open && placed.is_none_or(|at| at == (now.left, now.top));
+    if placed.is_none() {
+        let (x, y) = win::mouse();
+        move_to(hwnd, win::monitor_at(x, y), |(w, h), area, gap| {
+            (area.right - w - gap, (area.bottom - h - gap).max(area.top))
         });
     }
+    app(|a| {
+        a.mem = sys::memory();
+        a.cpu.measure(800);
+        a.weigh_temp();
+        a.autostart = sys::autostart();
+        if !was_open {
+            // 열 때마다 바닥에서부터 물이 차오른다
+            a.knobs = a.switches().map(|on| on as u8 as f32);
+            a.water.refill();
+        }
+    });
+    // 다 그린 뒤에 보여서 흰 화면이 번쩍이지 않게 한다
+    win::cloak(hwnd, !was_open);
+    let shy = hooks::many(); // 시험하는 동안 사용자가 쓰던 창을 뒤로 보내지 않는다
+    let how = if shy { SW_SHOWNA } else { SW_SHOW };
+    win::show(hwnd, if win::iconic(hwnd) { SW_RESTORE } else { how });
+    make_room(hwnd, follow);
+    win::redraw_now(hwnd);
+    win::cloak(hwnd, false);
+    if !shy {
+        win::to_front(hwnd);
+    }
+    app(|a| {
+        a.pulse();
+        a.animate();
+    });
 }
 
 fn hide(hwnd: HWND) {
-    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    win::show(hwnd, SW_HIDE);
     app(|a| {
         a.commit();
         a.show_sheet(Sheet::Settings);
@@ -1175,66 +1113,54 @@ fn menu(hwnd: HWND, from: HWND) {
     }) else {
         return;
     };
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        let Ok(sizes) = CreatePopupMenu() else {
-            let _ = DestroyMenu(m);
-            return;
-        };
-        for (i, (name, percent)) in widget::SIZES.into_iter().enumerate() {
-            let mark = if percent == size { MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(sizes, mark, SIZE_ID + i, &HSTRING::from(format!("{name}\t{percent}%")));
+    let (Some(m), Some(sizes)) = (win::Menu::new(), win::Menu::new()) else { return };
+    let check = |on: bool| if on { MF_CHECKED } else { MF_STRING };
+    let gray = |on: bool| if on { MF_GRAYED } else { MF_STRING };
+    for (i, (name, percent)) in widget::SIZES.into_iter().enumerate() {
+        sizes.add(check(percent == size), SIZE_ID + i, &format!("{name}\t{percent}%"));
+    }
+    m.add(MF_STRING, 1, if on { "끄기" } else { "켜기" });
+    m.add(gray(busy), 2, "지금 부스트");
+    m.add(MF_STRING, 3, "설정 열기");
+    m.line();
+    m.add(check(widget), 5, "작은 위젯 보이기");
+    m.fold(gray(!widget), "위젯 크기", sizes);
+    m.add(MF_STRING, 6, "위젯 꾸미기");
+    m.add(MF_STRING, 4, "프로그램 끝내기");
+    m.bold(3);
+    let at = win::mouse();
+    // 이 창을 앞으로 가져와야 메뉴 밖을 눌렀을 때 메뉴가 닫힌다
+    let before = win::front();
+    win::to_front(from);
+    // 그림을 고르는 창이 떠 있을 때 메뉴를 열었다 닫아도, 그 창은 아직 떠 있다
+    let asking = app(|a| std::mem::replace(&mut a.menu_open, true)) == Some(true);
+    let picked = m.pick(at, from);
+    app(|a| a.menu_open = asking);
+    drop(m);
+    if from != hwnd {
+        win::to_front(before); // 위젯은 쓰던 창을 방해하지 않는다
+    }
+    match picked {
+        1 => {
+            app(|a| a.set_power(!on));
         }
-        let _ = AppendMenuW(m, MF_STRING, 1, if on { w!("끄기") } else { w!("켜기") });
-        let _ = AppendMenuW(m, if busy { MF_GRAYED } else { MF_STRING }, 2, w!("지금 부스트"));
-        let _ = AppendMenuW(m, MF_STRING, 3, w!("설정 열기"));
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(m, if widget { MF_CHECKED } else { MF_STRING }, 5, w!("작은 위젯 보이기"));
-        let look = MF_POPUP | if widget { MF_STRING } else { MF_GRAYED };
-        if AppendMenuW(m, look, sizes.0 as usize, w!("위젯 크기")).is_err() {
-            let _ = DestroyMenu(sizes); // 붙이지 못한 메뉴는 따로 지워야 한다
+        2 => {
+            app(|a| a.boost(false));
         }
-        let _ = AppendMenuW(m, MF_STRING, 6, w!("위젯 꾸미기"));
-        let _ = AppendMenuW(m, MF_STRING, 4, w!("프로그램 끝내기"));
-        let _ = SetMenuDefaultItem(m, 3, 0);
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
-        // 이 창을 앞으로 가져와야 메뉴 밖을 눌렀을 때 메뉴가 닫힌다
-        let before = GetForegroundWindow();
-        let _ = SetForegroundWindow(from);
-        // 그림을 고르는 창이 떠 있을 때 메뉴를 열었다 닫아도, 그 창은 아직 떠 있다
-        let asking = app(|a| std::mem::replace(&mut a.menu_open, true)) == Some(true);
-        let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, None, from, None);
-        let _ = PostMessageW(Some(from), WM_NULL, WPARAM(0), LPARAM(0));
-        app(|a| a.menu_open = asking);
-        let _ = DestroyMenu(m);
-        if from != hwnd {
-            let _ = SetForegroundWindow(before); // 위젯은 쓰던 창을 방해하지 않는다
+        3 => show(hwnd, false),
+        4 => win::destroy(hwnd),
+        5 => {
+            app(|a| a.set_widget(!widget));
         }
-        match picked.0 {
-            1 => {
-                app(|a| a.set_power(!on));
-            }
-            2 => {
-                app(|a| a.boost(false));
-            }
-            3 => show(hwnd, false),
-            4 => {
-                let _ = DestroyWindow(hwnd);
-            }
-            5 => {
-                app(|a| a.set_widget(!widget));
-            }
-            6 => {
-                show(hwnd, false);
-                app(|a| a.turn_to(Sheet::Looks));
-            }
-            id if id as usize >= SIZE_ID => {
-                app(|a| a.choose_size(widget::SIZES[id as usize - SIZE_ID].1));
-            }
-            _ => {
-                app(|a| a.switch_if_idle());
-            }
+        6 => {
+            show(hwnd, false);
+            app(|a| a.turn_to(Sheet::Looks));
+        }
+        id if id >= SIZE_ID => {
+            app(|a| a.choose_size(widget::SIZES[id - SIZE_ID].1));
+        }
+        _ => {
+            app(|a| a.switch_if_idle());
         }
     }
 }
@@ -1243,54 +1169,48 @@ pub fn point(l: LPARAM) -> (i32, i32) {
     (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
 }
 
-fn to_client(hwnd: HWND, (x, y): (i32, i32)) -> (i32, i32) {
-    let mut p = POINT { x, y };
-    let _ = unsafe { ScreenToClient(hwnd, &mut p) };
-    (p.x, p.y)
-}
-
-/// 마우스가 창을 벗어나면 WM_MOUSELEAVE 를 받는다
+/// 마우스가 창을 벗어나면 WM_MOUSELEAVE 를 받는다. 시험에서는 실제 마우스가 창 위에 없어서 받지 않는다.
 pub fn track_leave(hwnd: HWND) {
-    if hooks::many() {
-        return; // 시험에서는 실제 마우스가 창 위에 없다
+    if !hooks::many() {
+        win::track_leave(hwnd);
     }
-    let mut t = TRACKMOUSEEVENT {
-        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-        dwFlags: TME_LEAVE,
-        hwndTrack: hwnd,
-        dwHoverTime: 0,
-    };
-    let _ = unsafe { TrackMouseEvent(&mut t) };
 }
 
-extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+struct Main;
+
+impl win::Answer for Main {
+    fn answer(m: &Message) -> Option<LRESULT> {
+        window(m)
+    }
+}
+
+fn window(m: &Message) -> Option<LRESULT> {
+    let (hwnd, w, l) = (m.hwnd, m.w, m.l);
     // 배율을 걷어 낸 좌표
     let at = |(x, y): (i32, i32), a: &App| (x as f32 * 96.0 / a.dpi as f32, y as f32 * 96.0 / a.dpi as f32);
-    let handled = match msg {
+    let handled = match m.id {
         WM_PAINT => app(|a| a.paint()).is_some(),
-        WM_ERASEBKGND => return LRESULT(1),
+        WM_ERASEBKGND => return Some(LRESULT(1)),
         // 창 전체를 우리가 그리는 영역으로 쓴다
-        WM_NCCALCSIZE if w.0 != 0 => return LRESULT(0),
+        WM_NCCALCSIZE if w.0 != 0 => return Some(LRESULT(0)),
         WM_NCHITTEST => {
             let grab = app(|a| {
-                let (x, y) = at(to_client(hwnd, point(l)), a);
+                let (x, y) = at(win::to_client(hwnd, point(l)), a);
                 a.grabs_window(x, y)
             });
-            return LRESULT(if grab == Some(true) { HTCAPTION } else { HTCLIENT } as isize);
+            return Some(LRESULT(if grab == Some(true) { HTCAPTION } else { HTCLIENT } as isize));
         }
         WM_NCLBUTTONDOWN => {
             app(|a| a.commit());
             false
         }
         WM_SETCURSOR if l.0 as u32 & 0xFFFF == HTCLIENT => {
-            let mut p = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut p) };
-            let id = app(|a| {
-                let (x, y) = at(to_client(hwnd, (p.x, p.y)), a);
+            let now = app(|a| {
+                let (x, y) = at(win::to_client(hwnd, win::mouse()), a);
                 a.cursor(x, y)
             });
-            unsafe { SetCursor(LoadCursorW(None, id.unwrap_or(IDC_ARROW)).ok()) };
-            return LRESULT(1);
+            now.unwrap_or(Cursor::Arrow).set();
+            return Some(LRESULT(1));
         }
         WM_TIMER => app(|a| match w.0 {
             TICK => {
@@ -1336,19 +1256,17 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let p = at(point(l), a);
                 a.mouse_up(Some(p))
             });
-            let _ = unsafe { ReleaseCapture() };
+            win::release();
             match done.flatten() {
                 Some(Ctl::Close) => hide(hwnd),
-                Some(Ctl::Minimize) => {
-                    let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
-                }
+                Some(Ctl::Minimize) => win::show(hwnd, SW_MINIMIZE),
                 _ => {}
             }
             true
         }
         WM_CAPTURECHANGED => app(|a| a.mouse_up(None)).is_some(),
         WM_MOUSEWHEEL => app(|a| {
-            let (x, y) = at(to_client(hwnd, point(l)), a);
+            let (x, y) = at(win::to_client(hwnd, point(l)), a);
             a.wheel(x, y, (w.0 >> 16) as i16 > 0);
         })
         .is_some(),
@@ -1356,7 +1274,7 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             // 누르고 있는 Enter·Space 는 한 번으로 친다. 「모두 지우기」를 두 번 누른 것이 되면 안 된다.
             let (vk, held) = (VIRTUAL_KEY(w.0 as u16), l.0 & 1 << 30 != 0);
             if held && matches!(vk, VK_RETURN | VK_SPACE) {
-                return LRESULT(0);
+                return Some(LRESULT(0));
             }
             if app(|a| a.key(vk)) == Some(true) {
                 hide(hwnd);
@@ -1391,7 +1309,7 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_APP_NEWS => {
             if app(|a| a.news.1.try_recv().is_ok_and(|n| a.hear(n))) == Some(true) {
-                let _ = unsafe { DestroyWindow(hwnd) };
+                win::destroy(hwnd);
             }
             true
         }
@@ -1407,12 +1325,11 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             true
         }
         WM_DPICHANGED => {
-            let r = unsafe { *(l.0 as *const RECT) };
-            let area = screen(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }).1;
+            let r = m.advised()?;
+            let area = screen(win::monitor_under(&r)).1;
             let dpi = fit((w.0 & 0xFFFF) as u32, area.bottom - area.top);
             app(|a| a.dpi = dpi);
-            let (w, h) = size(dpi);
-            let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+            win::place(hwnd, (r.left, r.top), Some(size(dpi)));
             app(|a| a.redraw());
             true
         }
@@ -1448,28 +1365,24 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 a.recorder.stop();
                 a.tray.remove();
             });
-            unsafe { PostQuitMessage(0) };
+            win::quit();
             true
         }
-        _ if msg == taskbar_created() => app(|a| {
+        id if id == taskbar_created() => app(|a| {
             a.tray.forget();
             a.refresh_tray();
         })
         .is_some(),
         _ => false,
     };
-    if handled {
-        LRESULT(0)
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, w, l) }
-    }
+    handled.then_some(LRESULT(0))
 }
 
 /// 탐색기(작업 표시줄)가 다시 시작됐을 때 오는 메시지
 fn taskbar_created() -> u32 {
     use std::sync::OnceLock;
     static ID: OnceLock<u32> = OnceLock::new();
-    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+    *ID.get_or_init(|| win::named_message("TaskbarCreated"))
 }
 
 #[cfg(test)]

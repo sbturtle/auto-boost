@@ -2,18 +2,10 @@
 //!
 //! 작업 관리자에 보이는 이름은 대부분 앱이 뒤에서 켜 둔 부품이다. 부품은 그것을 켠 앱의 몫으로 센다.
 
-use crate::sys;
+use crate::process::{path_of, processes, written, Process};
+use crate::win;
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
 use std::path::Path;
-use windows::core::{w, BOOL, HSTRING, PCWSTR};
-use windows::Wdk::System::SystemInformation::{
-    NtQuerySystemInformation, SystemProcessInformation, SYSTEM_INFORMATION_CLASS,
-};
-use windows::Win32::Foundation::{HWND, LPARAM, UNICODE_STRING};
-use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
-use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 주인을 알 수 없는 개발용 부품을 모아 부르는 이름
 const TOOLS: &str = "개발 도구";
@@ -64,101 +56,6 @@ const NAMES: [(&str, &str); 8] = [
     ("mspcmanagerservice", "PC Manager"),
 ];
 
-#[derive(Clone, Default)]
-pub struct Process {
-    pub pid: u32,
-    parent: u32,
-    /// 켜진 때. 번호(pid)는 다시 쓰이므로 둘을 함께 봐야 같은 프로그램인지 알 수 있다.
-    pub born: i64,
-    /// 지금까지 CPU 를 쓴 시간(초)
-    pub cpu: f64,
-    /// 혼자 쓰고 있는 실제 메모리
-    pub memory: u64,
-    /// 확장자를 뺀 파일 이름(소문자)
-    file: String,
-}
-
-/// 이 계정으로 로그인한 화면에서 돌고 있는 프로그램들. 같은 PC 를 쓰는 다른 사람의 앱과 서비스는 뺀다.
-/// 하나씩 열어 보지 않고 한 번에 받아서 수백 개라도 금방 끝난다.
-pub fn processes() -> Vec<Process> {
-    #[repr(C)]
-    struct Entry {
-        next: u32,
-        threads: u32,
-        memory: i64,
-        faults: u32,
-        most_threads: u32,
-        cycles: u64,
-        born: i64,
-        user: i64,
-        kernel: i64,
-        name_bytes: u16,
-        name_room: u16,
-        name: *const u16,
-        priority: i32,
-        pid: usize,
-        parent: usize,
-        handles: u32,
-        session: u32,
-    }
-    let mut mine = 0;
-    if unsafe { ProcessIdToSessionId(std::process::id(), &mut mine) }.is_err() {
-        return vec![];
-    }
-    let mut buf = vec![0u64; 1 << 16];
-    loop {
-        let mut need = 0u32;
-        let size = (buf.len() * 8) as u32;
-        let r = unsafe { NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr() as _, size, &mut need) };
-        if r.is_ok() {
-            break;
-        }
-        if need <= size || need > 1 << 28 {
-            return vec![];
-        }
-        buf.resize(need as usize / 8 + (1 << 13), 0); // 다시 묻는 사이에 늘어날 수 있다
-    }
-    let mut all = vec![];
-    let mut at = buf.as_ptr() as *const u8;
-    loop {
-        let e = unsafe { &*(at as *const Entry) };
-        if e.pid != 0 && e.session == mine {
-            let name = match e.name.is_null() {
-                true => String::new(),
-                false => {
-                    let wide = unsafe { std::slice::from_raw_parts(e.name, e.name_bytes as usize / 2) };
-                    String::from_utf16_lossy(wide).to_lowercase()
-                }
-            };
-            all.push(Process {
-                pid: e.pid as u32,
-                parent: e.parent as u32,
-                born: e.born,
-                cpu: (e.user + e.kernel) as f64 / 1e7,
-                memory: e.memory.max(0) as u64,
-                file: name.strip_suffix(".exe").unwrap_or(&name).to_string(),
-            });
-        }
-        if e.next == 0 {
-            return all;
-        }
-        at = unsafe { at.add(e.next as usize) };
-    }
-}
-
-/// 제목이 있는 창을 띄워 둔 프로그램들
-fn with_window() -> HashSet<u32> {
-    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
-        if IsWindowVisible(h).as_bool() && GetWindowTextLengthW(h) > 0 && GetWindow(h, GW_OWNER).is_err() {
-            (*(out.0 as *mut HashSet<u32>)).insert(sys::window_pid(h));
-        }
-        true.into()
-    }
-    let mut all = HashSet::new();
-    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize)) };
-    all
-}
-
 /// 누구의 몫인지
 enum Owner<'a> {
     App(&'a Process),
@@ -196,7 +93,7 @@ pub struct Names {
 impl Names {
     /// 프로그램마다 앱 이름을 붙인다
     pub fn sort(&mut self, all: &[Process]) -> Vec<String> {
-        let (by, windowed) = (all.iter().map(|p| (p.pid, p)).collect(), with_window());
+        let (by, windowed) = (all.iter().map(|p| (p.pid, p)).collect(), win::owners());
         let mut known: HashMap<u32, String> = HashMap::new();
         let names: Vec<String> = all
             .iter()
@@ -227,41 +124,18 @@ impl Names {
         if let Some(name) = crate::hooks::front_app() {
             return name;
         }
-        let mut class = [0u16; 32];
-        let pid = unsafe {
-            let h = GetForegroundWindow();
-            let n = GetClassNameW(h, &mut class).max(0) as usize;
-            match String::from_utf16_lossy(&class[..n]).as_str() {
-                "" | "Progman" | "WorkerW" | "Shell_TrayWnd" => return None,
-                // 스토어 앱은 Windows 가 만든 틀 안에 진짜 창이 들어 있다
-                "ApplicationFrameWindow" => {
-                    sys::window_pid(FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None).unwrap_or(h))
-                }
-                _ => sys::window_pid(h),
-            }
-        };
+        let h = win::front();
+        let pid = win::pid_of(match win::class_of(h).as_str() {
+            "" | "Progman" | "WorkerW" | "Shell_TrayWnd" => return None,
+            // 스토어 앱은 Windows 가 만든 틀 안에 진짜 창이 들어 있다
+            "ApplicationFrameWindow" => win::child(h, "Windows.UI.Core.CoreWindow").unwrap_or(h),
+            _ => h,
+        });
         if !self.pids.contains_key(&pid) {
             self.sort(&processes());
         }
         self.pids.get(&pid).filter(|n| *n != WINDOWS).cloned()
     }
-}
-
-/// 실행 파일의 경로(`\Device\HarddiskVolume3\…`). 백신처럼 보호된 프로그램은 열어 볼 수 없어서 번호로 묻는다.
-fn path_of(pid: u32) -> Option<String> {
-    #[repr(C)]
-    struct Ask {
-        pid: usize,
-        name: UNICODE_STRING,
-    }
-    const PROCESS_PATH: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(88);
-    let mut buf = [0u16; 1024];
-    let name = UNICODE_STRING { Length: 0, MaximumLength: 2048, Buffer: windows::core::PWSTR(buf.as_mut_ptr()) };
-    let mut ask = Ask { pid: pid as usize, name };
-    let size = size_of::<Ask>() as u32;
-    unsafe { NtQuerySystemInformation(PROCESS_PATH, &mut ask as *mut _ as _, size, &mut 0) }.ok().ok()?;
-    // 메모리 압축처럼 Windows 가 속에서 돌리는 것은 경로 대신 이름만 있다
-    Some(String::from_utf16_lossy(&buf[..ask.name.Length as usize / 2])).filter(|p| p.starts_with('\\'))
 }
 
 /// Windows 폴더에 들어 있는지
@@ -271,33 +145,6 @@ fn in_windows(path: &str) -> bool {
     // 드라이브 글자를 떼고, \Device\HarddiskVolume3\ 다음부터 견준다
     let inside = path.splitn(4, '\\').nth(3).unwrap_or_default().to_lowercase();
     !folder.is_empty() && inside.strip_prefix(folder).is_some_and(|rest| rest.starts_with('\\'))
-}
-
-/// 실행 파일에 적혀 있는 이름(탐색기 속성의 「파일 설명」)
-pub fn written(path: &str) -> Option<String> {
-    let path = HSTRING::from(path);
-    unsafe {
-        let size = GetFileVersionInfoSizeW(&path, None);
-        let mut data = vec![0u8; size as usize];
-        if size == 0 {
-            return None;
-        }
-        GetFileVersionInfoW(&path, None, size, data.as_mut_ptr() as _).ok()?;
-        let query = |what: &str| {
-            let (mut at, mut len) = (std::ptr::null_mut::<c_void>(), 0u32);
-            let found = VerQueryValueW(data.as_ptr() as _, &HSTRING::from(what), &mut at, &mut len).as_bool();
-            (found && len > 0 && !at.is_null()).then_some((at, len as usize))
-        };
-        let (at, len) = query(r"\VarFileInfo\Translation")?;
-        let langs = std::slice::from_raw_parts(at as *const [u16; 2], len / 4);
-        langs.iter().find_map(|[lang, page]| {
-            ["FileDescription", "ProductName"].iter().find_map(|key| {
-                let (at, _) = query(&format!(r"\StringFileInfo\{lang:04x}{page:04x}\{key}"))?;
-                let text = PCWSTR(at as _).to_string().ok()?;
-                Some(text.trim().to_string()).filter(|t| !t.is_empty())
-            })
-        })
-    }
 }
 
 /// 군더더기를 뗀다. 적힌 이름이 없으면 파일 이름을 쓴다.

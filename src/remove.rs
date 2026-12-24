@@ -3,16 +3,13 @@
 
 pub mod window;
 
-use crate::{apps, hooks, picture, record, settings, sys, ui, update};
+use crate::{hooks, picture, process, record, settings, sys, ui, update, win};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::System::Threading::{
-    OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, WM_DESTROY};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::WM_DESTROY;
 
 /// `build.rs` 가 실행 파일에 적는 이름
 const PRODUCT: &str = "자동 부스트";
@@ -117,7 +114,7 @@ fn is_blank(f: &Path) -> bool {
 }
 
 fn written(f: &Path) -> Option<String> {
-    f.to_str().and_then(apps::written)
+    f.to_str().and_then(process::written)
 }
 
 fn is_ours(exe: &Path) -> bool {
@@ -135,15 +132,11 @@ fn wipe(f: &Path) {
 
 /// 떠 있는 자동 부스트의 창, 프로세스 번호, 실행 파일
 fn windows() -> Vec<(HWND, u32, PathBuf)> {
-    let (mut all, mut last) = (vec![], HWND::default());
-    while let Ok(h) = unsafe { FindWindowExW(None, Some(last), ui::CLASS, None) } {
-        last = h;
-        let pid = sys::window_pid(h);
-        if let Some(exe) = sys::image_file(pid).map(PathBuf::from).filter(|exe| is_ours(exe)) {
-            all.push((h, pid, exe));
-        }
-    }
-    all
+    let ours = |h| {
+        let pid = win::pid_of(h);
+        process::image_file(pid).map(PathBuf::from).filter(|exe| is_ours(exe)).map(|exe| (h, pid, exe))
+    };
+    win::all_of(ui::CLASS).into_iter().filter_map(ours).collect()
 }
 
 /// 모두 끝낸다. 업데이트하는 중이면 새로 켜진 것이 뒤따라 나올 수 있어서 몇 번 살펴본다.
@@ -161,15 +154,12 @@ fn close_all() -> bool {
 }
 
 fn close(h: HWND, pid: u32) {
-    unsafe {
-        let process = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid);
-        // 닫기(WM_CLOSE)는 트레이로 숨기기만 한다. 이 메시지를 받으면 1.0.0 부터 모든 버전이 트레이 아이콘을 치우고 끝난다.
-        let _ = PostMessageW(Some(h), WM_DESTROY, WPARAM(0), LPARAM(0));
-        let Ok(process) = process else { return sleep(Duration::from_secs(1)) };
-        if WaitForSingleObject(process, 5_000) != WAIT_OBJECT_0 {
-            let _ = TerminateProcess(process, 0);
-            WaitForSingleObject(process, 2_000);
-        }
-        let _ = CloseHandle(process);
+    let running = process::Running::open(pid);
+    // 닫기(WM_CLOSE)는 트레이로 숨기기만 한다. 이 메시지를 받으면 1.0.0 부터 모든 버전이 트레이 아이콘을 치우고 끝난다.
+    win::post(h, WM_DESTROY, 0);
+    let Some(running) = running else { return sleep(Duration::from_secs(1)) };
+    if !running.ends_within(5_000) {
+        running.kill();
+        running.ends_within(2_000);
     }
 }

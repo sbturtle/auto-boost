@@ -5,20 +5,13 @@
 //! 바꿀 때가 되면 새 파일로 켜 보고, 제대로 뜨지 않으면 원래대로 되돌린다(`switch`).
 //! 사용자나 PC 에 대한 정보는 보내지 않는다. 요청에 담기는 것은 프로그램 이름과 버전뿐이다.
 
-use crate::hooks;
+use crate::net::get;
+use crate::process;
 use crate::signature::{bytes, genuine, sha256};
-use std::ffi::c_void;
-use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
-use std::{fmt, fs, io, ptr, thread};
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::System::Threading::WaitForInputIdle;
-
-const RELEASES: &str = "/sbturtle/auto-boost/releases";
+use std::{fmt, fs, io, thread};
 
 /// 업데이트하면서 켠 프로그램에 붙는 표시. 이전 프로그램이 아직 떠 있어도 그대로 켜진다.
 pub const JUST_UPDATED: &str = "--updated";
@@ -130,7 +123,7 @@ pub fn files_of(exe: PathBuf) -> [PathBuf; 3] {
 /// 켜서 메시지를 기다리는 데까지 가고, 그 뒤로도 잠시 살아 있는지 본다
 fn starts(c: &mut Command) -> bool {
     let Ok(mut new) = c.spawn() else { return false };
-    let ready = unsafe { WaitForInputIdle(HANDLE(new.as_raw_handle()), 10_000) } == 0;
+    let ready = process::ready(&new, 10_000);
     thread::sleep(Duration::from_secs(2));
     if ready && matches!(new.try_wait(), Ok(None)) {
         return true;
@@ -153,58 +146,6 @@ fn notice(text: &str) -> Option<(Version, [u8; 32])> {
     let value = |name| Some(text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == name)?.1.trim());
     let (version, sum) = (Version::parse(value("version")?)?, bytes(value("sha256")?)?);
     genuine(&version.to_string(), &sum, &bytes(value("signature")?)?).then_some((version, sum))
-}
-
-// ---------------------------------------------------------------- 내려받기
-
-/// 놓으면 닫히는 WinHTTP 핸들
-struct Net(*mut c_void);
-
-impl Net {
-    fn new(h: *mut c_void) -> Option<Self> {
-        (!h.is_null()).then_some(Net(h))
-    }
-}
-
-impl Drop for Net {
-    fn drop(&mut self) {
-        let _ = unsafe { WinHttpCloseHandle(self.0) };
-    }
-}
-
-/// 릴리스 주소 아래의 파일을 받는다. `limit` 바이트를 넘으면 그만둔다.
-fn get(path: &str, limit: usize) -> Option<Vec<u8>> {
-    let agent = HSTRING::from(format!("AutoBoost/{}", Version::current()));
-    let path = HSTRING::from(format!("{RELEASES}{path}"));
-    let (host, port, flags) = match hooks::server() {
-        Some(port) => (w!("127.0.0.1"), port, WINHTTP_OPEN_REQUEST_FLAGS(0)),
-        None => (w!("github.com"), 443, WINHTTP_FLAG_SECURE),
-    };
-    unsafe {
-        let session = Net::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        let server = Net::new(WinHttpConnect(session.0, host, port, 0))?;
-        let r = Net::new(WinHttpOpenRequest(server.0, w!("GET"), &path, None, None, ptr::null(), flags))?;
-        WinHttpSendRequest(r.0, None, None, 0, 0, 0).ok()?;
-        WinHttpReceiveResponse(r.0, ptr::null_mut()).ok()?;
-        let (mut status, mut size) = (0u32, 4u32);
-        let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
-        let into = Some(&mut status as *mut _ as _);
-        WinHttpQueryHeaders(r.0, what, PCWSTR::null(), into, &mut size, ptr::null_mut()).ok()?;
-        if status != 200 {
-            return None;
-        }
-        let (mut all, mut part, mut n) = (vec![], [0u8; 16 << 10], 0u32);
-        loop {
-            WinHttpReadData(r.0, part.as_mut_ptr() as _, part.len() as u32, &mut n).ok()?;
-            if n == 0 {
-                return Some(all);
-            }
-            all.extend(&part[..n as usize]);
-            if all.len() > limit {
-                return None;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
