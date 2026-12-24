@@ -14,8 +14,8 @@ permissions:
   contents: read
 
 env:
-  # GNU 도구로 빌드하면 Visual C++ 재배포 패키지가 없는 PC 에서도 실행된다
-  RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-gnu
+  # 컴파일러와 링커에 주는 설정은 .cargo/config.toml 에 있다
+  RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
 
 defaults:
   run:
@@ -47,6 +47,23 @@ jobs:
 
       - name: 빌드
         run: cargo build --release --locked
+
+      - name: 실행 파일 확인
+        shell: pwsh
+        run: |
+          $files = [ordered]@{ 'AutoBoost' = '자동 부스트'; 'AutoBoost-Uninstall' = '자동 부스트 지우기' }
+          foreach ($name in $files.Keys) {
+            $file = Get-Item "target/release/$name.exe"
+            $bytes = [IO.File]::ReadAllBytes($file)
+            # 주소 무작위 배치(0x60), 데이터 실행 방지(0x100), 제어 흐름 보호(0x4000)
+            $flags = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 0x5E)
+            if (($flags -band 0x4160) -ne 0x4160) { throw "$name 에 보호 기능이 빠졌습니다(0x$($flags.ToString('X')))" }
+            if ([Text.Encoding]::ASCII.GetString($bytes) -match '(?i)(vcruntime|msvcp)\d+\.dll|api-ms-win-crt-') {
+              throw "$name 이 재배포 패키지를 찾습니다($($Matches[0]))"
+            }
+            # 지우는 프로그램은 파일 설명에 적힌 이름으로 지울 파일을 알아본다
+            if ($file.VersionInfo.FileDescription -ne $files[$name]) { throw "$name 의 파일 설명이 다릅니다($($file.VersionInfo.FileDescription))" }
+          }
 
       - name: 켜지는지 확인
         shell: pwsh

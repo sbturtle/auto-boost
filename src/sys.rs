@@ -243,7 +243,7 @@ pub fn tray_files() -> Vec<PathBuf> {
     const SEEN: PCWSTR = w!(r"Control Panel\NotifyIconSettings");
     let (mut root, mut all) = (HKEY::default(), vec![]);
     unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, SEEN, 0, KEY_READ, &mut root).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, SEEN, None, KEY_READ, &mut root).is_err() {
             return all;
         }
         let mut name = [0u16; 256];

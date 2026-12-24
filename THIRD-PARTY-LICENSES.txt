@@ -6,7 +6,7 @@
 2. Rust 표준 라이브러리 (MIT 또는 Apache-2.0)
    https://github.com/rust-lang/rust
 
-3. windows, windows-core, windows-result, windows-strings, windows-targets 크레이트 (MIT 또는 Apache-2.0)
+3. windows, windows-collections, windows-core, windows-future, windows-link, windows-numerics, windows-result, windows-strings, windows-threading 크레이트 (MIT 또는 Apache-2.0)
    https://github.com/microsoft/windows-rs
 
     MIT License

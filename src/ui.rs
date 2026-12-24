@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use view::{pop_at, H, PERCENT, TANK_END, W};
 use water::{near, Stir, Water};
 use widget::{beside, overlap, Widget};
-use windows::core::{w, Result, HSTRING, PCWSTR};
+use windows::core::{w, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -326,15 +326,15 @@ impl App {
     }
 
     fn timer(&self, id: usize, ms: u32) {
-        unsafe { SetTimer(self.hwnd, id, ms, None) };
+        unsafe { SetTimer(Some(self.hwnd), id, ms, None) };
     }
 
     fn stop_timer(&self, id: usize) {
-        let _ = unsafe { KillTimer(self.hwnd, id) };
+        let _ = unsafe { KillTimer(Some(self.hwnd), id) };
     }
 
     fn redraw(&self) {
-        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
 
     /// 창의 `top` 부터 `bottom` 까지만 다시 그린다
@@ -344,7 +344,7 @@ impl App {
         let _ = unsafe { GetClientRect(self.hwnd, &mut r) };
         r.top = ((top * z).floor() as i32).max(0);
         r.bottom = r.bottom.min((bottom * z).ceil() as i32);
-        let _ = unsafe { InvalidateRect(self.hwnd, Some(&r), false) };
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), Some(&r), false) };
     }
 
     fn switches(&self) -> [bool; 7] {
@@ -511,7 +511,7 @@ impl App {
         let (to, hwnd) = (self.news.0.clone(), self.hwnd.0 as isize);
         std::thread::spawn(move || {
             let _ = to.send(work());
-            let _ = unsafe { PostMessageW(HWND(hwnd as _), WM_APP_NEWS, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_APP_NEWS, WPARAM(0), LPARAM(0)) };
         });
     }
 
@@ -996,7 +996,7 @@ pub fn run(in_tray: bool, stopped_at: Option<String>) -> Result<()> {
             H as i32,
             None,
             None,
-            me,
+            Some(me),
             None,
         )?;
         // 숫자만 받으므로 한글 입력기를 붙이지 않는다
@@ -1204,8 +1204,8 @@ fn menu(hwnd: HWND, from: HWND) {
         let _ = SetForegroundWindow(from);
         // 그림을 고르는 창이 떠 있을 때 메뉴를 열었다 닫아도, 그 창은 아직 떠 있다
         let asking = app(|a| std::mem::replace(&mut a.menu_open, true)) == Some(true);
-        let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, from, None);
-        let _ = PostMessageW(from, WM_NULL, WPARAM(0), LPARAM(0));
+        let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, None, from, None);
+        let _ = PostMessageW(Some(from), WM_NULL, WPARAM(0), LPARAM(0));
         app(|a| a.menu_open = asking);
         let _ = DestroyMenu(m);
         if from != hwnd {
@@ -1289,7 +1289,7 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let (x, y) = at(to_client(hwnd, (p.x, p.y)), a);
                 a.cursor(x, y)
             });
-            unsafe { SetCursor(LoadCursorW(None, id.unwrap_or(IDC_ARROW)).unwrap_or_default()) };
+            unsafe { SetCursor(LoadCursorW(None, id.unwrap_or(IDC_ARROW)).ok()) };
             return LRESULT(1);
         }
         WM_TIMER => app(|a| match w.0 {

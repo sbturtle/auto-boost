@@ -6,11 +6,11 @@ use crate::sys;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, BOOL, HSTRING, PCWSTR};
 use windows::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation, SYSTEM_INFORMATION_CLASS,
 };
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, UNICODE_STRING};
+use windows::Win32::Foundation::{HWND, LPARAM, UNICODE_STRING};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -235,7 +235,7 @@ impl Names {
                 "" | "Progman" | "WorkerW" | "Shell_TrayWnd" => return None,
                 // 스토어 앱은 Windows 가 만든 틀 안에 진짜 창이 들어 있다
                 "ApplicationFrameWindow" => {
-                    sys::window_pid(FindWindowExW(h, None, w!("Windows.UI.Core.CoreWindow"), None).unwrap_or(h))
+                    sys::window_pid(FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None).unwrap_or(h))
                 }
                 _ => sys::window_pid(h),
             }
@@ -282,7 +282,7 @@ pub fn written(path: &str) -> Option<String> {
         if size == 0 {
             return None;
         }
-        GetFileVersionInfoW(&path, 0, size, data.as_mut_ptr() as _).ok()?;
+        GetFileVersionInfoW(&path, None, size, data.as_mut_ptr() as _).ok()?;
         let query = |what: &str| {
             let (mut at, mut len) = (std::ptr::null_mut::<c_void>(), 0u32);
             let found = VerQueryValueW(data.as_ptr() as _, &HSTRING::from(what), &mut at, &mut len).as_bool();

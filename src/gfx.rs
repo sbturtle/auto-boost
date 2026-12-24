@@ -6,15 +6,15 @@ use crate::picture::Picture;
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::ptr;
-use windows::core::{w, Interface, Result, PCWSTR};
-use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, POINT, RECT, SIZE};
+use windows::core::{w, Interface, Result, BOOL, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows_numerics::{Matrix3x2, Vector2};
 
 // ---------------------------------------------------------------- 색과 좌표
 
@@ -69,8 +69,8 @@ impl Rect {
     }
 }
 
-fn pt((x, y): (f32, f32)) -> D2D_POINT_2F {
-    D2D_POINT_2F { x, y }
+fn pt((x, y): (f32, f32)) -> Vector2 {
+    Vector2 { X: x, Y: y }
 }
 
 // ---------------------------------------------------------------- 글꼴
@@ -154,7 +154,7 @@ impl Buffer {
         unsafe {
             let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut ptr::null_mut(), None, 0)?;
             let dc = CreateCompatibleDC(None);
-            Ok(Buffer { dc, bmp, old: SelectObject(dc, bmp), size })
+            Ok(Buffer { dc, bmp, old: SelectObject(dc, bmp.into()), size })
         }
     }
 }
@@ -163,7 +163,7 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
             SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bmp);
+            let _ = DeleteObject(self.bmp.into());
             let _ = DeleteDC(self.dc);
         }
     }
@@ -311,7 +311,7 @@ impl Gfx {
         }
         let b = ready(buffer, size)?;
         self.render(b, dirty, dpi, draw)?;
-        unsafe { BitBlt(to, dirty.left, dirty.top, w, h, b.dc, dirty.left, dirty.top, SRCCOPY) }
+        unsafe { BitBlt(to, dirty.left, dirty.top, w, h, Some(b.dc), dirty.left, dirty.top, SRCCOPY) }
     }
 
     /// 투명한 곳이 있는 창을 통째로 그린다. 자리와 크기가 그림과 함께 바뀌어서 배율이 달라져도 깜박이지 않는다.
@@ -343,7 +343,7 @@ impl Gfx {
                     None,
                     Some(&at),
                     Some(&cut),
-                    b.dc,
+                    Some(b.dc),
                     Some(&from),
                     COLORREF(0),
                     Some(&blend),
@@ -376,13 +376,13 @@ impl Gfx {
         unsafe { self.target.DrawRoundedRectangle(&rr, self.ink(c), width, None) };
     }
 
-    pub fn dot(&self, (x, y): (f32, f32), radius: f32, c: Color) {
-        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: radius, radiusY: radius };
+    pub fn dot(&self, at: (f32, f32), radius: f32, c: Color) {
+        let e = D2D1_ELLIPSE { point: pt(at), radiusX: radius, radiusY: radius };
         unsafe { self.target.FillEllipse(&e, self.ink(c)) };
     }
 
-    pub fn oval(&self, (x, y): (f32, f32), (w, h): (f32, f32), c: Color) {
-        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: w, radiusY: h };
+    pub fn oval(&self, at: (f32, f32), (w, h): (f32, f32), c: Color) {
+        let e = D2D1_ELLIPSE { point: pt(at), radiusX: w, radiusY: h };
         unsafe { self.target.FillEllipse(&e, self.ink(c)) };
     }
 
@@ -461,7 +461,7 @@ impl Gfx {
         unsafe {
             let p = self.d2d.CreatePathGeometry()?;
             let sink = p.Open()?;
-            let points: Vec<D2D_POINT_2F> = points.iter().copied().map(pt).collect();
+            let points: Vec<Vector2> = points.iter().copied().map(pt).collect();
             if let [first, rest @ ..] = &points[..] {
                 sink.BeginFigure(*first, D2D1_FIGURE_BEGIN_FILLED);
                 sink.AddLines(rest);

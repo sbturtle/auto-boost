@@ -93,7 +93,7 @@
 
 ## 직접 빌드하기
 
-[rustup](https://rustup.rs)으로 `stable-x86_64-pc-windows-gnu`를 설치한 뒤 빌드합니다. Visual Studio는 필요 없습니다.
+[rustup](https://rustup.rs)과 [Visual C++ 빌드 도구](https://visualstudio.microsoft.com/ko/visual-cpp-build-tools/)를 설치한 뒤 `stable-x86_64-pc-windows-msvc` 도구 체인으로 빌드합니다.
 
 ```powershell
 cargo test
