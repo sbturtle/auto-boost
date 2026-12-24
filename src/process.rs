@@ -1,6 +1,6 @@
 //! 돌고 있는 프로그램을 살펴보고 끝내는 Windows 함수를 안전하게 감싼 것.
 //!
-//! 번호(pid)로 부르는 함수는 그 프로그램이 이미 꺼졌으면 None 을 돌려준다.
+//! 번호(pid)로 찾는 함수는 찾지 못하면 None 을 돌려준다. 꺼진 프로그램의 번호는 다른 프로그램이 이어받을 수 있다.
 
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;

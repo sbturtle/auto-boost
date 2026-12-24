@@ -47,7 +47,7 @@ extern "system" fn procedure<T: Answer>(hwnd: HWND, id: u32, w: WPARAM, l: LPARA
     T::answer(&m).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, id, w, l) })
 }
 
-/// 창이 모두 끝날 때까지(`quit`) 메시지를 나눠 준다
+/// 끝내라고 할 때까지(`quit`) 메시지를 나눠 준다
 pub fn run() {
     let mut m = MSG::default();
     unsafe {
@@ -370,7 +370,7 @@ pub fn dpi_at(m: HMONITOR) -> u32 {
     x
 }
 
-/// 모니터의 이름. 배율이나 해상도를 바꿔도 그대로다. 이름이 없는 가상 모니터면 화면 번호를 쓴다.
+/// 모니터를 가리키는 장치 경로. 배율이나 해상도를 바꿔도 그대로다. 경로가 없는 가상 모니터면 화면 이름(`\\.\DISPLAY1`)을 쓴다.
 pub fn monitor_name(m: HMONITOR) -> Vec<u16> {
     let mut i = MONITORINFOEXW::default();
     i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
