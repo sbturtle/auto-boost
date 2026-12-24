@@ -1,4 +1,4 @@
-# 배포용 빌드(MSVC)에만 적용된다
+# 배포용과 같은 MSVC 도구로 빌드할 때 적용된다
 [target.x86_64-pc-windows-msvc]
 rustflags = [
   # 함수 주소를 바꿔치기해 엉뚱한 코드를 실행시키는 공격을 Windows 가 막게 한다(Control Flow Guard)
