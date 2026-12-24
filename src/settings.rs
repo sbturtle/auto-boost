@@ -23,6 +23,10 @@ pub struct Settings {
     pub widget: bool,
     /// 앱을 얼마나 썼는지 모을지. 사용자가 직접 켰을 때만 모은다.
     pub record: bool,
+    /// 트레이 아이콘에 메모리만큼 물을 채울지
+    pub gauge: bool,
+    /// 알아서 부스트했는데도 기준보다 높으면 알릴지
+    pub warn: bool,
     /// 오래된 임시 파일을 며칠마다 알아서 지울지
     pub tidy: bool,
     /// 마지막으로 정리한 날
@@ -54,12 +58,14 @@ impl Default for Settings {
             update: true,
             widget: false,
             record: false,
+            gauge: true,
+            warn: true,
             tidy: false,
             tidied: None,
             widget_at: None,
             widget_screen: None,
             widget_size: 100,
-            pet: Pet::Duck,
+            pet: Pet::Biori,
             tint: None,
         }
     }
@@ -84,10 +90,10 @@ impl Settings {
     fn format(&self) -> String {
         let r = &self.rules;
         let mut s = format!(
-            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\npet={}\nrecord={}\ntidy={}\n",
+            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\npet={}\nrecord={}\ngauge={}\nwarn={}\ntidy={}\n",
             self.on, r.threshold, r.every, r.slow_on, r.slow_after, r.slow_every, r.stop_on, r.stop_after,
             if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update, self.widget,
-            self.widget_size, self.pet.key(), self.record, self.tidy,
+            self.widget_size, self.pet.key(), self.record, self.gauge, self.warn, self.tidy,
         );
         if let Some(d) = self.tidied {
             s += &format!("tidied={d}\n");
@@ -130,6 +136,8 @@ impl Settings {
                 ("update", Ok(b)) => s.update = b,
                 ("widget", Ok(b)) => s.widget = b,
                 ("record", Ok(b)) => s.record = b,
+                ("gauge", Ok(b)) => s.gauge = b,
+                ("warn", Ok(b)) => s.warn = b,
                 ("tidy", Ok(b)) => s.tidy = b,
                 _ => {}
             }
@@ -182,6 +190,8 @@ mod tests {
             update: false,
             widget: true,
             record: true,
+            gauge: false,
+            warn: false,
             tidy: true,
             tidied: Some(Date(2026, 12, 4)),
             widget_at: Some((-2100, 40)), // 왼쪽 모니터는 좌표가 음수다

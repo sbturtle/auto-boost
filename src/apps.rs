@@ -153,6 +153,30 @@ impl Names {
     }
 }
 
+/// 지금 메모리를 많이 쓰는 앱을 찾는다. 앱 이름은 한 번 읽고 기억한다.
+#[derive(Default)]
+pub struct Eaters {
+    names: Names,
+}
+
+impl Eaters {
+    /// 많이 쓰는 차례로 `n` 개. Windows 가 스스로 쓰는 몫은 뺀다.
+    pub fn look(&mut self, n: usize) -> Vec<(String, u64)> {
+        let mut all = crate::hooks::eaters().unwrap_or_else(|| {
+            let list = processes();
+            let mut sum: HashMap<String, u64> = HashMap::new();
+            for (p, name) in list.iter().zip(self.names.sort(&list)) {
+                *sum.entry(name).or_default() += p.memory;
+            }
+            sum.into_iter().collect()
+        });
+        all.retain(|a| a.0 != WINDOWS && a.1 > 0);
+        all.sort_by(|a, b| (b.1, &a.0).cmp(&(a.1, &b.0)));
+        all.truncate(n);
+        all
+    }
+}
+
 /// Windows 폴더에 들어 있는지
 fn in_windows(path: &str) -> bool {
     let root = std::env::var("SystemRoot").unwrap_or_default().to_lowercase();

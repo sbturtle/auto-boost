@@ -86,12 +86,12 @@ mod on {
         let text = fs::read_to_string(d.join("ports")).unwrap_or_default();
         text.split_whitespace().any(|n| n.parse() == Ok(pid))
     }
-    /// 소개 그림을 찍을 때 쓰는 지어낸 서버들. 한 줄에 `포트|이름|종류|켠 앱|켜진 지 몇 분` 을 적는다.
+    /// 소개 그림을 찍을 때 쓰는 지어낸 서버들. 한 줄에 `포트|이름|종류|켠 앱|켜진 지 몇 분|메모리(MB)` 를 적는다.
     pub fn servers() -> Option<Seen> {
         let text = fs::read_to_string(dir()?.join("servers")).ok()?;
         let mut servers = vec![];
         for (i, line) in text.lines().enumerate() {
-            let [ports, name, kind, by, minutes] = line.split('|').collect::<Vec<_>>()[..] else { continue };
+            let [ports, name, kind, by, minutes, memory] = line.split('|').collect::<Vec<_>>()[..] else { continue };
             let ports: Vec<u16> = ports.split(',').filter_map(|n| n.parse().ok()).collect();
             servers.push(Server {
                 pid: i as u32,
@@ -107,9 +107,16 @@ mod on {
                     app => By::App(app.into()),
                 },
                 age: minutes.parse::<u64>().unwrap_or(0) * 60,
+                memory: memory.parse::<u64>().ok().map(|mb| mb << 20),
             });
         }
         Some(Seen { servers, hidden: 4 })
+    }
+    /// 사용자가 켜 둔 앱이 시험이나 소개 그림에 나오지 않게, `eaters` 파일에 적힌 앱만 있는 것으로 본다. 한 줄에 `이름|메모리(MB)` 를 적는다.
+    pub fn eaters() -> Option<Vec<(String, u64)>> {
+        let text = fs::read_to_string(dir()?.join("eaters")).unwrap_or_default();
+        let lines = text.lines().filter_map(|l| l.split_once('|'));
+        Some(lines.filter_map(|(name, mb)| Some((name.to_string(), mb.parse::<u64>().ok()? << 20))).collect())
     }
     /// 진짜 휴지통 대신 `bin` 파일에 적힌 용량을 쓴다
     pub fn bin() -> Option<u64> {
@@ -169,6 +176,10 @@ mod on {
         let Some(d) = dir() else { return };
         let lines: Vec<String> = list().iter().map(|(n, r)| format!("{n} {} {} {} {}", r.x, r.y, r.w, r.h)).collect();
         let _ = fs::write(d.join("areas"), lines.join("\n"));
+    }
+    /// 시험할 때는 사용자의 트레이에 아이콘을 더하지 않고, 무엇을 보일지만 적어 둔다
+    pub fn tray(what: &str) {
+        let _ = dir().map(|d| fs::write(d.join("tray"), what));
     }
     pub fn log(what: &str) {
         let Some(d) = dir() else { return };
@@ -247,6 +258,9 @@ mod on {
     pub fn servers() -> Option<crate::servers::Seen> {
         None
     }
+    pub fn eaters() -> Option<Vec<(String, u64)>> {
+        None
+    }
     pub fn many() -> bool {
         false
     }
@@ -261,6 +275,7 @@ mod on {
     }
     pub fn picture(_: &str, _: Option<&Buffer>) {}
     pub fn areas(_: impl FnOnce() -> Vec<(String, crate::gfx::Rect)>) {}
+    pub fn tray(_: &str) {}
     pub fn log(_: &str) {}
 }
 

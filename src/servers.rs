@@ -8,6 +8,7 @@ use crate::hooks;
 use crate::process::{command, everyone, folder, marked, path_of, ports, seconds_since, Place, Port, Process, Running};
 use crate::sys::near;
 use crate::win;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
@@ -27,6 +28,8 @@ pub struct Server {
     pub by: By,
     /// 켜진 뒤로 지난 시간(초)
     pub age: u64,
+    /// 스스로와 속에서 켠 것들이 쓰는 메모리. Docker 와 WSL 안에서 켠 것은 알 수 없다.
+    pub memory: Option<u64>,
 }
 
 /// 누가 켰는지
@@ -164,7 +167,7 @@ fn kind(p: &Process, command: &str) -> Option<(&'static str, Shape)> {
     Some(clue.map_or((name, shape), |c| (c.1, c.2)))
 }
 
-/// 명령을 켜진 프로그램이 받는 것과 똑같이 낱말로 나눈다(Microsoft C 의 규칙). 빈 낱말도 남긴다.
+/// 명령을 켜진 프로그램이 받는 것과 똑같이 낱말로 나눈다(Microsoft C의 규칙). 빈 낱말도 남긴다.
 /// 다르게 나누면 서버에 넘긴 값의 일부를 파일로 잘못 볼 수 있다.
 fn words(command: &str) -> Vec<String> {
     let gap = |c: &char| [' ', '\t'].contains(c);
@@ -429,13 +432,43 @@ impl Finder {
                     kind: a.kind,
                     by: a.by.clone(),
                     age: seconds_since(p.born),
+                    memory: None,
                 });
             }
         }
-        // 49152번부터는 프로그램이 아무 번호나 받아 쓴 것이라 뒤에 둔다
-        servers.sort_by_key(|s| (s.ports[0] >= 49_152, s.ports[0], s.pid));
+        let known = servers.iter().filter(|s| !matches!(s.by, By::Docker | By::Wsl)).map(|s| s.pid).collect();
+        let used = shares(&all, &by, &known, &windowed);
+        for s in &mut servers {
+            s.memory = used.get(&s.pid).copied();
+        }
+        servers.sort_by_key(|s| (Reverse(s.memory), s.ports[0], s.pid));
         Seen { servers, hidden: hidden.len() }
     }
+}
+
+/// 서버마다 쓰는 메모리. 서버가 켠 것도 그 서버의 몫이고, 서버가 다른 서버를 켰으면 저마다의 몫으로 나눈다.
+fn shares(
+    all: &[Process],
+    by: &HashMap<u32, &Process>,
+    servers: &HashSet<u32>,
+    windowed: &HashSet<u32>,
+) -> HashMap<u32, u64> {
+    let mut used = HashMap::new();
+    for p in all {
+        let mut now = p;
+        for _ in 0..64 {
+            if servers.contains(&now.pid) {
+                *used.entry(now.pid).or_default() += p.memory;
+                break;
+            }
+            // 서버가 띄운 브라우저처럼 창이 있는 것은 따로 쓰는 앱이다
+            match parent(now, by).filter(|_| !windowed.contains(&now.pid)) {
+                Some(up) => now = up,
+                None => break,
+            }
+        }
+    }
+    used
 }
 
 /// 서버가 아니면 None
@@ -773,6 +806,7 @@ mod tests {
             kind: None,
             by: By::Shell,
             age: 0,
+            memory: None,
         };
         let how = [stop(&s(born)), stop(&s(born - 1))];
         let alive = child.try_wait().unwrap().is_none();

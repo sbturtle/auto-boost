@@ -1,21 +1,23 @@
-//! 켜져 있는 로컬 서버를 보고 끄는 화면. 설정 대신 아래쪽 판에 나온다.
+//! 켜져 있는 로컬 서버를 보고 끄는 화면
 
-use super::view::W;
+use super::view::{size, W};
 use super::*;
 use crate::gfx::{alpha, rect, Align, Font, Gfx, Rect};
 use crate::pet;
 use crate::servers::{stop, By, Finder, Seen, Server, Stopped};
+use std::cmp::Reverse;
 
 const L: f32 = 24.0;
-const LIST: f32 = 344.0;
+const LIST: f32 = 156.0;
 const CARD: Rect = rect(16.0, LIST, W - 32.0, 58.0);
 const STEP: f32 = 66.0;
 /// 칸 안의 오른쪽 끝
 const END: f32 = CARD.x + CARD.w - 12.0;
 /// 한 번에 보이는 서버의 수
-pub const SHOWN: usize = 5;
-/// 이 화면을 보고 있는 동안 다시 둘러보는 간격
+pub const SHOWN: usize = 7;
+/// 이 화면을 보고 있는 동안 다시 둘러보는 간격. 홈에는 몇 개인지만 나와서 덜 자주 본다.
 const EVERY: u64 = 2_000;
+const SELDOM: u64 = 10_000;
 
 /// 서버 화면의 상태
 #[derive(Default)]
@@ -55,6 +57,12 @@ impl Servers {
         self.all().get(self.leaf * SHOWN + i)
     }
 
+    /// 켜져 있는 서버의 수와 모두 합친 메모리. 아직 둘러보지 않았으면 없다.
+    pub fn count(&self) -> Option<(usize, u64)> {
+        let all = &self.seen.as_ref()?.servers;
+        Some((all.len(), all.iter().filter_map(|s| s.memory).sum()))
+    }
+
     fn leaves(&self) -> usize {
         self.all().len().div_ceil(SHOWN).max(1)
     }
@@ -67,7 +75,7 @@ impl App {
             Ctl::Visit(i) => self.port_area(i),
             // 다시 물을 때는 글이 길어진다
             Ctl::Halt(i) if self.asks(i) => rect(END - 100.0, row(i) + 14.0, 100.0, 30.0),
-            Ctl::Halt(i) => rect(END - 52.0, row(i) + 14.0, 52.0, 30.0),
+            Ctl::Halt(i) => rect(END - 46.0, row(i) + 14.0, 46.0, 30.0),
             _ => rect(0.0, 0.0, 0.0, 0.0),
         }
     }
@@ -75,7 +83,7 @@ impl App {
     fn port_area(&self, i: usize) -> Rect {
         // 포트가 여럿이면 아래에 한 줄이 더 붙는다
         let more = self.servers.at(i).is_some_and(|s| s.ports.len() > 1);
-        rect(CARD.x + 12.0, LIST + STEP * i as f32 + if more { 6.0 } else { 14.0 }, 58.0, 30.0)
+        rect(CARD.x + 10.0, LIST + STEP * i as f32 + if more { 6.0 } else { 14.0 }, 56.0, 30.0)
     }
 
     pub fn servers_enabled(&self, c: Ctl) -> bool {
@@ -121,13 +129,22 @@ impl App {
     pub fn open_servers(&mut self) {
         let s = &mut self.servers;
         (s.leaf, s.sure, s.said, s.looked_at) = (0, None, None, 0);
+        if let Some(seen) = &mut s.seen {
+            seen.servers.sort_by_key(|s| Reverse(s.memory));
+        }
         self.look_for_servers();
     }
 
-    /// 이 화면을 보고 있는 동안에만, 지난번에 둘러본 지 얼마쯤 지났으면 다시 둘러본다
+    /// 이 화면이나 홈을 보고 있는 동안에만, 지난번에 둘러본 지 얼마쯤 지났으면 다시 둘러본다
     pub fn look_for_servers(&mut self) {
+        let every = match self.sheet {
+            _ if !self.open() || win::iconic(self.hwnd) => return,
+            Sheet::Servers => EVERY,
+            Sheet::Home => SELDOM,
+            _ => return,
+        };
         let now = sys::awake_ms();
-        let due = self.sheet == Sheet::Servers && !win::iconic(self.hwnd) && now >= self.servers.looked_at + EVERY;
+        let due = self.servers.looked_at == 0 || now >= self.servers.looked_at + every;
         let Some(mut finder) = due.then(|| self.servers.finder.take()).flatten() else { return };
         self.servers.looked_at = now;
         self.behind(move || {
@@ -136,9 +153,11 @@ impl App {
         });
     }
 
-    pub fn saw_servers(&mut self, finder: Finder, seen: Seen) {
+    pub fn saw_servers(&mut self, finder: Finder, mut seen: Seen) {
         let s = &mut self.servers;
         s.finder = Some(finder);
+        // 쓰는 메모리는 계속 바뀐다. 보고 있는 동안 줄이 뒤바뀌지 않게, 이미 보이던 서버는 그 차례를 지킨다.
+        seen.servers.sort_by_key(|x| s.all().iter().position(|y| y.same(x)).unwrap_or(usize::MAX));
         if let Some(port) = s.back.take() {
             let by = seen.servers.iter().find(|s| s.ports.contains(&port)).map(|s| &s.by);
             s.said = Some((
@@ -181,8 +200,9 @@ impl App {
         // 끄는 동안에는 「끄기」를 잠시 누를 수 없을 뿐이다
         if lost && self.sheet == Sheet::Servers && self.servers.stopping.is_none() {
             let there = self.focus.filter(|&c| self.enabled(c));
-            self.focus =
-                there.or_else(|| (0..SHOWN).rev().map(Ctl::Halt).find(|&c| self.enabled(c))).or(Some(Ctl::Records));
+            self.focus = there
+                .or_else(|| (0..SHOWN).rev().map(Ctl::Halt).find(|&c| self.enabled(c)))
+                .or(Some(Ctl::Tab(Sheet::Servers)));
         }
     }
 
@@ -207,12 +227,16 @@ impl App {
             self.draw_no_server(g);
         } else {
             let head = format!("켜져 있는 서버 {}개", seen.servers.len());
-            g.text(&head, rect(L, 285.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
+            g.text(&head, rect(L, 102.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
             let about = match seen.hidden {
-                0 => "이 PC에서 켜져 있는 개발용 서버예요".to_string(),
+                0 => "메모리를 많이 쓰는 순서예요".to_string(),
                 n => format!("앱 {n}개가 속에서 쓰는 것은 뺐어요"),
             };
-            g.text(&about, rect(L, 309.0, 250.0, 20.0), Font::Small, Align::Left, t.sub);
+            let about = match s.count() {
+                Some((_, used)) if used > 0 => format!("모두 합쳐 {} · {about}", size(used)),
+                _ => about,
+            };
+            g.text(&about, rect(L, 126.0, 330.0, 20.0), Font::Small, Align::Left, t.sub);
             if s.leaves() > 1 {
                 self.draw_turn(g);
             }
@@ -232,7 +256,7 @@ impl App {
             _ => return,
         };
         let w = g.width(&foot, Font::Label).min(W - 32.0);
-        g.name(&foot, rect((W - w) / 2.0, 690.0, w + 2.0, 20.0), Font::Label, color);
+        g.name(&foot, rect((W - w) / 2.0, 617.0, w + 2.0, 20.0), Font::Label, color);
     }
 
     fn draw_server(&self, g: &Gfx, i: usize, s: &Server) {
@@ -251,12 +275,17 @@ impl App {
         g.text(&s.ports[0].to_string(), port, Font::Strong, Align::Center, ink);
         if s.ports.len() > 1 {
             let more = format!("외 {}개", s.ports.len() - 1);
-            g.text(&more, rect(port.x, port.y + 31.0, port.w, 16.0), Font::Small, Align::Center, t.sub);
+            g.text(&more, rect(port.x, port.y + 31.0, port.w, 16.0), Font::Axis, Align::Center, t.sub);
         }
 
-        let x = port.x + port.w + 12.0;
+        let x = port.x + port.w + 10.0;
         let stopping = self.servers.stopping.as_ref().is_some_and(|a| a.same(s));
-        let end = if s.can_stop() { self.area(Ctl::Halt(i)).x - 8.0 } else { END };
+        let right = if s.can_stop() { self.area(Ctl::Halt(i)).x - 8.0 } else { END };
+        // 끌지 묻는 동안에는 단추가 넓어져서 메모리를 적을 자리가 없다
+        let used = s.memory.filter(|m| *m > 0 && !self.asks(i)).map(size).unwrap_or_default();
+        let ink = if self.servers.leaf == 0 && i == 0 { t.blue_text } else { t.text };
+        let end = right - if used.is_empty() { 0.0 } else { g.width(&used, Font::Label) + 8.0 };
+        g.text(&used, rect(right - 80.0, card.y + 9.0, 80.0, 22.0), Font::Label, Align::Right, ink);
         // 이름을 다 적고도 자리가 남으면 옆에 종류를 적는다
         let kind = s.kind.map(|k| (k, g.width(k, Font::Small)));
         let named = g.width(&s.name, Font::Name) + 1.0;
@@ -264,7 +293,7 @@ impl App {
         if let Some((kind, _)) = kind.filter(|(_, w)| x + named + 6.0 + w <= end) {
             g.text(kind, rect(x + named + 6.0, card.y + 10.0, end, 22.0), Font::Small, Align::Left, t.sub);
         }
-        g.name(&about(s), rect(x, card.y + 30.0, end - x, 19.0), Font::Label, t.sub);
+        g.name(&about(s), rect(x, card.y + 30.0, right - x, 19.0), Font::Label, t.sub);
 
         if stopping {
             return g.text("끄는 중", self.area(Ctl::Halt(i)), Font::Label, Align::Center, t.sub);
@@ -283,12 +312,12 @@ impl App {
     fn draw_no_server(&self, g: &Gfx) {
         let t = &self.theme;
         let mid = W / 2.0;
-        g.fill(rect(mid - 46.0, 423.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
-        pet::draw(g, self.host(), (mid, 420.0), 0.0, (-2.6, 2.6), true);
+        g.fill(rect(mid - 46.0, 303.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
+        pet::draw_still(g, self.host(), (mid, 300.0), (-2.6, 2.6), true);
         let line = |y: f32, s: &str, font, c| g.text(s, rect(0.0, y, W, 24.0), font, Align::Center, c);
-        line(458.0, "켜져 있는 서버가 없어요", Font::Head, t.text);
-        line(488.0, "개발할 때 켠 로컬 서버와 데이터베이스가 여기에 나와요", Font::Small, t.sub);
-        line(508.0, "누가 켰는지 보고, 쓰지 않는 것은 바로 끌 수 있어요", Font::Small, t.sub);
+        line(338.0, "켜져 있는 서버가 없어요", Font::Head, t.text);
+        line(368.0, "개발할 때 켠 로컬 서버와 데이터베이스가 여기에 나와요", Font::Small, t.sub);
+        line(388.0, "누가 켰는지 보고, 쓰지 않는 것은 바로 끌 수 있어요", Font::Small, t.sub);
     }
 }
 
@@ -330,6 +359,7 @@ mod tests {
             kind: Some("Next.js"),
             by: By::App("IntelliJ IDEA".into()),
             age: 59,
+            memory: None,
         };
         assert_eq!(about(&s), "IntelliJ IDEA에서 켬 · 방금");
         (s.by, s.age) = (By::Service, 60 * 60 * 25);

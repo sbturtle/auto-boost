@@ -1,38 +1,44 @@
 //! 창과 트레이 메뉴. 상태(App)는 창 스레드에서만 만지고, 정리 작업만 다른 스레드에서 돈다.
-//! 창의 배치와 그리기는 `ui/view.rs`, 앱 기록 화면은 `ui/page.rs`, 작은 위젯은 `ui/widget.rs`,
-//! 위젯을 꾸미는 화면은 `ui/looks.rs`, 로컬 서버 화면은 `ui/servers.rs`, 디스크 정리 화면은
-//! `ui/clean.rs` 에 있다.
+//! 창의 배치와 그리기는 `ui/view.rs`, 물과 거기에 뜬 캐릭터는 `ui/tank.rs`, 작은 위젯은 `ui/widget.rs` 에 있다.
+//! 화면은 저마다 파일이 하나씩이다: 홈 `home`, 로컬 서버 `servers`, 디스크 정리 `clean`, 앱 기록 `page`,
+//! 설정 `options`, 위젯 꾸미기 `looks`. 화면을 고르는 탭은 `tabs`.
 
 mod clean;
+mod home;
 mod looks;
+mod options;
 mod page;
 mod servers;
+mod tabs;
+mod tank;
 mod view;
 mod water;
 mod widget;
 
+use crate::apps::Eaters;
 use crate::boost::{self, Method, Outcome};
 use crate::clean::{Kind, Survey, Swept};
 use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
-use crate::pet::Pet;
+use crate::pet::{Actor, Pet};
 use crate::picture::{Picture, Taken};
 use crate::record::{self, By, Recorder};
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
 use crate::servers::{Finder, Seen, Server, Stopped};
 use crate::settings::{Settings, WIDGET_SIZE};
 use crate::sys::{self, Cpu, Memory};
-use crate::tray::Tray;
+use crate::tray::{Level, Tray};
 use crate::update::{self, Found, Version};
 use crate::win::{self, Cursor, Message};
 use clean::Clean;
+use home::Home;
 use looks::TINT_COUNT;
 use page::Page;
 use servers::Servers;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
-use view::{pop_at, H, PERCENT, TANK_END, W};
+use view::{pop_at, H, PERCENT, W};
 use water::{near, Stir, Water};
 use widget::{beside, overlap, Widget};
 use windows::core::Result;
@@ -48,6 +54,8 @@ pub use view::{Theme, WHITE};
 pub const CLASS: &str = "AutoBoostWindow";
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
+/// 트레이에서 띄운 알림을 눌렀다
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 const WM_APP_NEWS: u32 = WM_APP + 3;
 const WM_APP_ROOM: u32 = WM_APP + 4;
 const WM_APP_ASK: u32 = WM_APP + 5;
@@ -80,11 +88,14 @@ enum Ctl {
     Widget,
     Autostart,
     Update,
-    /// 앱 기록 화면을 연다. 다른 화면에서는 설정으로 돌아간다.
-    Records,
-    /// 서버 화면과 정리 화면을 연다
-    Servers,
-    Clean,
+    /// 트레이 아이콘의 물 높이와, 부스트로 안 풀릴 때의 알림
+    Gauge,
+    Warn,
+    /// 맨 아래에서 화면을 고르는 탭
+    Tab(Sheet),
+    // 홈에서 다른 화면으로 가는 줄
+    ToServers,
+    ToSettings,
     // 앞뒤로 넘기기(앱 기록, 서버)
     Older,
     Newer,
@@ -101,8 +112,9 @@ enum Ctl {
     Rank(By),
     Record,
     Erase,
-    /// 위젯 꾸미기 화면을 연다
+    /// 위젯 꾸미기 화면을 열고, 거기서 설정으로 돌아온다
     Looks,
+    Back,
     // 위젯 꾸미기 화면. 색과 크기는 몇 번째 칸인지로 적는다.
     Pet(Pet),
     Tint(usize),
@@ -113,83 +125,42 @@ enum Ctl {
     Entry,
 }
 
-/// Tab 으로 옮겨 다니는 순서. 지금 화면에 없는 것은 `enabled` 가 걸러 낸다.
-const FOCUS: [Ctl; 33 + 2 * servers::SHOWN + Pet::ALL.len() + TINT_COUNT + widget::SIZES.len()] = [
-    Ctl::Power,
-    Ctl::Value(Field::Threshold),
-    Ctl::Records,
-    Ctl::Servers,
-    Ctl::Clean,
-    Ctl::Older,
-    Ctl::Newer,
-    Ctl::Visit(0),
-    Ctl::Halt(0),
-    Ctl::Visit(1),
-    Ctl::Halt(1),
-    Ctl::Visit(2),
-    Ctl::Halt(2),
-    Ctl::Visit(3),
-    Ctl::Halt(3),
-    Ctl::Visit(4),
-    Ctl::Halt(4),
-    Ctl::Sweep,
-    Ctl::Pick(Kind::Temp),
-    Ctl::Pick(Kind::Reports),
-    Ctl::Pick(Kind::Browser),
-    Ctl::Pick(Kind::Bin),
-    Ctl::Tidy,
-    Ctl::Startup,
-    Ctl::Storage,
-    Ctl::Rank(By::Time),
-    Ctl::Rank(By::Memory),
-    Ctl::Rank(By::Cpu),
-    Ctl::Erase,
-    Ctl::Record,
-    Ctl::Now,
-    Ctl::Value(Field::Every),
-    Ctl::Value(Field::SlowAfter),
-    Ctl::Value(Field::SlowEvery),
-    Ctl::Slow,
-    Ctl::Value(Field::StopAfter),
-    Ctl::Stop,
-    Ctl::Quiet,
-    Ctl::Manager,
-    Ctl::Pet(Pet::Duck),
-    Ctl::Pet(Pet::Penguin),
-    Ctl::Pet(Pet::Frog),
-    Ctl::Pet(Pet::Cat),
-    Ctl::Pet(Pet::Whale),
-    Ctl::Pet(Pet::Boat),
-    Ctl::Pet(Pet::Own),
-    Ctl::Pet(Pet::None),
-    Ctl::Tint(0),
-    Ctl::Tint(1),
-    Ctl::Tint(2),
-    Ctl::Tint(3),
-    Ctl::Tint(4),
-    Ctl::Tint(5),
-    Ctl::Tint(6),
-    Ctl::Tint(7),
-    Ctl::Size(0),
-    Ctl::Size(1),
-    Ctl::Size(2),
-    Ctl::Size(3),
-    Ctl::Looks,
-    Ctl::Widget,
-    Ctl::Autostart,
-    Ctl::Update,
-];
+/// 누를 수 있는 것들. Tab 으로 옮겨 다니는 순서이기도 하다. 지금 화면에 없는 것은 `enabled` 가 걸러 낸다.
+fn controls() -> impl Iterator<Item = Ctl> {
+    let home = [Ctl::Power, Ctl::Value(Field::Threshold), Ctl::Now, Ctl::ToServers, Ctl::ToSettings];
+    let turn = [Ctl::Back, Ctl::Older, Ctl::Newer];
+    let servers = (0..servers::SHOWN).flat_map(|i| [Ctl::Visit(i), Ctl::Halt(i)]);
+    let clean = [Ctl::Sweep].into_iter().chain(Kind::ALL.map(Ctl::Pick)).chain([Ctl::Tidy, Ctl::Startup, Ctl::Storage]);
+    let page = [By::Time, By::Memory, By::Cpu].map(Ctl::Rank).into_iter().chain([Ctl::Erase, Ctl::Record]);
+    let options = [
+        Ctl::Value(Field::Every),
+        Ctl::Value(Field::SlowAfter),
+        Ctl::Value(Field::SlowEvery),
+        Ctl::Slow,
+        Ctl::Value(Field::StopAfter),
+        Ctl::Stop,
+        Ctl::Quiet,
+        Ctl::Manager,
+    ];
+    let looks = Pet::ALL.map(Ctl::Pet).into_iter().chain((0..TINT_COUNT).map(Ctl::Tint));
+    let looks = looks.chain((0..widget::SIZES.len()).map(Ctl::Size));
+    let last = [Ctl::Looks, Ctl::Widget, Ctl::Autostart, Ctl::Update, Ctl::Gauge, Ctl::Warn];
+    let all = home.into_iter().chain(turn).chain(servers).chain(clean).chain(page).chain(options).chain(looks);
+    all.chain(last).chain(Sheet::TABS.map(Ctl::Tab))
+}
 
 // ---------------------------------------------------------------- 상태
 
-/// 아래쪽 판에 나온 것
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// 판에 나온 화면
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sheet {
-    Settings,
-    Records,
-    Looks,
+    Home,
     Servers,
     Clean,
+    Records,
+    Settings,
+    /// 설정 안에서 연다
+    Looks,
 }
 
 /// 열려 있는 조절 판
@@ -210,13 +181,17 @@ struct Drag {
 
 /// 다른 스레드에서 끝난 일
 enum News {
-    Boosted(Outcome),
+    /// 부스트한 결과와, 알아서 한 것인지
+    Boosted(Outcome, bool),
     Found(Option<Found>),
     /// 비울 수 있는 용량과, 화면을 보면서 기다린 것인지
     Weighed(Survey, bool),
     Swept(Vec<Kind>, Swept, Survey),
     Picture(Taken),
     Servers(Box<Finder>, Seen),
+    Eaters(Box<Eaters>, Vec<(String, u64)>),
+    /// 부스트한 뒤의 사용률과, 그때 메모리를 많이 쓰던 앱
+    Stuck(f64, Vec<(String, u64)>),
     Stopped(Server, Stopped),
     Switched(bool),
 }
@@ -251,6 +226,10 @@ struct App {
     cpu: Cpu,
     recorder: Recorder,
     sheet: Sheet,
+    /// 판이 올라온 만큼(0=홈, 1=다른 화면)과, 탭에서 고른 곳을 알리는 바탕의 자리
+    raised: f32,
+    tab_at: f32,
+    home: Home,
     page: Page,
     servers: Servers,
     clean: Clean,
@@ -269,6 +248,7 @@ struct App {
     /// 바꿔 봤지만 제대로 뜨지 않은 버전
     skip: Option<Version>,
     tray: Tray,
+    alarm: Alarm,
     menu_open: bool,
     gfx: Option<Gfx>,
     buffer: Option<Buffer>,
@@ -283,14 +263,39 @@ struct App {
     /// 마지막으로 휠을 굴린 값과 자리. 기준선이 마우스 밑에서 빠져나가도 이어서 굴릴 수 있게 한다.
     wheel: Option<(Field, f32, f32)>,
     /// 스위치 손잡이 위치(0=끔, 1=켬): 전원, 늦추기, 끄기, 시작 프로그램, 자동 업데이트, 위젯, 앱 기록,
-    /// 정리할 것 넷, 알아서 정리하기
-    knobs: [f32; 12],
+    /// 정리할 것 넷, 알아서 정리하기, 트레이의 물 높이, 알림
+    knobs: [f32; 14],
     water: Water,
+    /// 창의 물에 뜬 캐릭터
+    actor: Actor,
     last_frame: Option<Instant>,
     widget: Widget,
     /// 프로그램이 창을 놓은 자리. 지금 자리와 다르면 사용자가 옮긴 것이다. 띄운 적이 없으면 없다.
     placed: Option<(i32, i32)>,
     news: (Sender<News>, Receiver<News>),
+}
+
+/// 같은 알림을 되풀이하지 않게 한다. 한 번 알렸으면, 기준 아래로 내려갔다가 다시 넘었을 때만 또 알린다.
+#[derive(Default)]
+struct Alarm {
+    rang: Option<u64>,
+    eased: bool,
+}
+
+impl Alarm {
+    /// 기준 아래로 내려왔다
+    fn ease(&mut self) {
+        self.eased = true;
+    }
+
+    /// 지금 알려도 되는지. 기준 언저리를 오르내려도 한 시간에 한 번만 알린다.
+    fn ring(&mut self, now: u64) -> bool {
+        let quiet = self.rang.is_none_or(|at| self.eased && now >= at + 60 * MINUTE);
+        if quiet {
+            *self = Alarm { rang: Some(now), eased: false };
+        }
+        quiet
+    }
 }
 
 thread_local! {
@@ -316,7 +321,10 @@ impl App {
             mem: sys::memory(),
             cpu: Cpu::default(),
             recorder: Recorder::new(),
-            sheet: Sheet::Settings,
+            sheet: Sheet::Home,
+            raised: 0.0,
+            tab_at: 0.0,
+            home: Home::new(),
             page: Page::new(),
             servers: Servers::new(),
             clean: Clean::default(),
@@ -329,6 +337,7 @@ impl App {
             asking: false,
             skip: None,
             tray: Tray::new(hwnd, WM_APP_TRAY, dpi),
+            alarm: Alarm::default(),
             menu_open: false,
             gfx: None,
             buffer: None,
@@ -340,8 +349,9 @@ impl App {
             edit: None,
             drag: None,
             wheel: None,
-            knobs: [0.0; 12],
+            knobs: [0.0; 14],
             water: Water::at(0.0),
+            actor: Actor::new(false),
             last_frame: None,
             widget,
             placed: None,
@@ -355,6 +365,8 @@ impl App {
         if a.s.record {
             a.recorder.start();
         }
+        a.widget.actor.wear(a.s.pet);
+        a.actor.wear(a.s.pet);
         a.rest();
         a.arm();
         a.refresh_tray();
@@ -386,23 +398,25 @@ impl App {
         win::redraw(self.hwnd, Some(&r));
     }
 
-    fn switches(&self) -> [bool; 12] {
+    fn switches(&self) -> [bool; 14] {
         let (s, r) = (&self.s, &self.s.rules);
         let [temp, reports, browser, bin] = Kind::ALL.map(|k| self.clean.chosen(k));
         let on = self.watch.is_some();
-        [on, r.slow_on, r.stop_on, self.autostart, s.update, s.widget, s.record, temp, reports, browser, bin, s.tidy]
+        let general = [on, r.slow_on, r.stop_on, self.autostart, s.update, s.widget, s.record];
+        let [a, b, c, d, e, f, g] = general;
+        [a, b, c, d, e, f, g, temp, reports, browser, bin, s.tidy, s.gauge, s.warn]
     }
 
     fn open(&self) -> bool {
         win::visible(self.hwnd)
     }
 
-    /// 창이나 위젯이 보이는 동안에만 1초마다 다시 잰다
+    /// 창이나 위젯이 보이는 동안에는 1초마다, 트레이 아이콘에만 보일 때는 5초마다 다시 잰다
     fn pulse(&self) {
-        if self.open() || self.s.widget {
-            self.timer(TICK, 1_000);
-        } else {
-            self.stop_timer(TICK);
+        match (self.open() || self.s.widget, self.s.gauge) {
+            (true, _) => self.timer(TICK, 1_000),
+            (_, true) => self.timer(TICK, 5_000),
+            _ => self.stop_timer(TICK),
         }
     }
 
@@ -433,7 +447,7 @@ impl App {
         hooks::log(&format!("check {verdict:?}"));
         match verdict {
             Verdict::Boost => self.boost(true),
-            Verdict::Quiet => {}
+            Verdict::Quiet => self.alarm.ease(),
             Verdict::Stop => {
                 self.watch = None;
                 self.stopped_at = Some(sys::clock_hhmm());
@@ -444,12 +458,24 @@ impl App {
         self.animate();
     }
 
+    /// 알아서 부스트했는데도 기준보다 높으면, 무엇이 쓰고 있는지 알린다. 창을 보고 있으면 거기에 다 나온다.
+    fn warn(&mut self, r: &Outcome) {
+        let stuck = r.error.is_none() && r.after > self.s.rules.threshold as f64;
+        let watching = self.open() && self.in_front();
+        if stuck && self.s.warn && !watching && self.alarm.ring(sys::awake_ms()) {
+            let after = r.after;
+            self.behind(move || News::Stuck(after, Eaters::default().look(2)));
+        }
+    }
+
     fn boost(&mut self, by_timer: bool) {
         if std::mem::replace(&mut self.boosting, true) {
             return;
         }
+        self.widget.actor.begin();
+        self.actor.begin();
         let method = self.s.method;
-        self.behind(move || News::Boosted(boost::run(method, by_timer)));
+        self.behind(move || News::Boosted(boost::run(method, by_timer), by_timer));
         self.animate();
     }
 
@@ -564,10 +590,19 @@ impl App {
     /// 창을 닫고 끝내야 하면 true
     fn hear(&mut self, news: News) -> bool {
         match news {
-            News::Boosted(r) => {
+            News::Boosted(r, by_timer) => {
                 self.boosting = false;
+                self.widget.actor.end(r.error.is_none());
+                self.actor.end(r.error.is_none());
+                self.home.stale();
                 if r.error.is_none() {
                     self.recorder.boosted();
+                    if r.after <= self.s.rules.threshold as f64 {
+                        self.alarm.ease();
+                    }
+                }
+                if by_timer {
+                    self.warn(&r);
                 }
                 self.last = Some((sys::clock_hhmm(), r));
                 self.boosted_at = sys::awake_ms();
@@ -579,6 +614,11 @@ impl App {
             News::Swept(kinds, done, survey) => self.swept(kinds, done, survey),
             News::Picture(p) => self.took(p),
             News::Servers(finder, seen) => self.saw_servers(*finder, seen),
+            News::Stuck(after, top) => {
+                let (title, text) = home::warning(after, &top);
+                self.tray.tell(&title, &text);
+            }
+            News::Eaters(finder, top) => self.saw_eaters(*finder, top),
             News::Stopped(server, how) => self.stopped_server(server, how),
             News::Switched(true) => return true,
             News::Switched(false) => {
@@ -608,12 +648,16 @@ impl App {
     fn refresh_tray(&mut self) {
         let on = self.watch.is_some();
         let tip = format!(
-            "자동 부스트 {}\n메모리 {:.0}% · {}% 넘으면 부스트",
+            "비오리 {}\n메모리 {:.0}% · {}% 넘으면 부스트",
             if on { "켜짐" } else { "꺼짐" },
             self.mem.percent,
             self.s.rules.threshold
         );
-        if self.tray.show(on, tip) {
+        let level = Level {
+            percent: self.mem.percent.round().clamp(0.0, 100.0) as u8,
+            over: self.mem.percent > self.s.rules.threshold as f64,
+        };
+        if self.tray.show(on, self.s.gauge.then_some(level), tip) {
             self.stop_timer(TRAY);
         } else {
             self.timer(TRAY, 2_000);
@@ -630,11 +674,19 @@ impl App {
     /// 움직임 없이 제자리에 둔다
     fn rest(&mut self) {
         self.knobs = self.switches().map(|on| on as u8 as f32);
+        (self.raised, self.tab_at) = self.stance();
         self.page.grown = 1.0;
         let level = self.mem.percent as f32;
         self.water.settle(level);
         self.widget.water.settle(level);
+        self.widget.actor.settle();
+        self.actor.settle();
         self.halt();
+    }
+
+    /// 지금 화면에서 판이 올라와 있을 만큼과 고른 탭의 자리
+    fn stance(&self) -> (f32, f32) {
+        ((self.sheet != Sheet::Home) as u8 as f32, self.sheet.tab() as f32)
     }
 
     fn halt(&mut self) {
@@ -672,6 +724,9 @@ impl App {
             sliding |= near(k, goal, 16.0 * dt, 0.01);
         }
         sliding |= near(&mut self.page.grown, 1.0, 9.0 * dt, 0.004);
+        let (raised, tab) = self.stance();
+        sliding |= near(&mut self.raised, raised, 14.0 * dt, 0.004);
+        sliding |= near(&mut self.tab_at, tab, 16.0 * dt, 0.01);
         let mut next = sliding.then_some(15);
         let mut sooner = |wait: Option<u32>| next = [next, wait].into_iter().flatten().min();
         if self.open() {
@@ -695,15 +750,17 @@ impl App {
             (_, true) => Stir::Calm,
             _ => Stir::Still,
         };
+        let acting = self.actor.step(dt).then_some(33);
+        let stir = if acting.is_some() && stir == Stir::Still { Stir::Calm } else { stir };
         let was = self.waves();
         let next = self.water.step(dt, self.mem.percent as f32, stir);
         let now = self.waves();
-        match (sliding, self.water.bubbling()) {
+        match (sliding, self.water.bubbling() || acting.is_some()) {
             (true, _) => self.redraw(),
-            (_, true) => self.redraw_rows(0.0, TANK_END),
+            (_, true) => self.redraw_rows(0.0, self.shore()),
             _ => self.redraw_rows(was.0.min(now.0), was.1.max(now.1)),
         }
-        next
+        next.into_iter().chain(acting).min()
     }
 
     // --- 입력 ---
@@ -711,17 +768,18 @@ impl App {
     fn enabled(&self, c: Ctl) -> bool {
         match c {
             Ctl::Minus | Ctl::Plus | Ctl::Entry => self.edit.is_some(),
-            Ctl::Minimize | Ctl::Close | Ctl::Power | Ctl::Value(Field::Threshold) | Ctl::Records => true,
+            Ctl::Minimize | Ctl::Close | Ctl::Tab(_) => true,
+            Ctl::Now => self.sheet == Sheet::Home && !self.boosting,
+            Ctl::Power | Ctl::Value(Field::Threshold) | Ctl::ToServers | Ctl::ToSettings => self.sheet == Sheet::Home,
             Ctl::Older | Ctl::Newer if self.sheet == Sheet::Servers => self.servers_enabled(c),
             Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_enabled(c),
             Ctl::Visit(_) | Ctl::Halt(_) => self.servers_enabled(c),
             Ctl::Sweep | Ctl::Pick(_) | Ctl::Tidy | Ctl::Startup | Ctl::Storage => self.clean_enabled(c),
-            Ctl::Pet(_) | Ctl::Tint(_) | Ctl::Size(_) => self.looks_enabled(c),
+            Ctl::Pet(_) | Ctl::Tint(_) | Ctl::Size(_) | Ctl::Back => self.looks_enabled(c),
             Ctl::Widget => matches!(self.sheet, Sheet::Settings | Sheet::Looks),
             _ if self.sheet != Sheet::Settings => false,
             Ctl::Value(Field::SlowAfter | Field::SlowEvery) => self.s.rules.slow_on,
             Ctl::Value(Field::StopAfter) => self.s.rules.stop_on,
-            Ctl::Now => !self.boosting,
             _ => true,
         }
     }
@@ -730,7 +788,7 @@ impl App {
         // 조절 판이 맨 위에 있으므로 먼저 본다
         [Ctl::Minus, Ctl::Plus, Ctl::Entry, Ctl::Minimize, Ctl::Close]
             .into_iter()
-            .chain(FOCUS)
+            .chain(controls())
             .find(|&c| self.enabled(c) && self.area(c).has(x, y))
             .or_else(|| self.on_line(x, y).then_some(Ctl::Value(Field::Threshold)))
     }
@@ -783,14 +841,25 @@ impl App {
                 }
                 self.changed();
             }
+            Ctl::Gauge => {
+                self.s.gauge = !self.s.gauge;
+                self.pulse();
+                self.refresh_tray();
+                self.changed();
+            }
+            Ctl::Warn => {
+                self.s.warn = !self.s.warn;
+                self.changed();
+            }
             Ctl::Widget => self.set_widget(!self.s.widget),
             Ctl::Now => self.boost(false),
             Ctl::Value(f) => self.edit(f),
-            Ctl::Records if self.sheet == Sheet::Settings => self.turn_to(Sheet::Records),
-            Ctl::Records => self.turn_to(Sheet::Settings),
+            // 보고 있는 화면의 탭을 다시 눌러도 하던 것을 잃지 않는다
+            Ctl::Tab(s) if s == self.sheet => {}
+            Ctl::Tab(s) => self.turn_to(s),
+            Ctl::ToServers => self.turn_to(Sheet::Servers),
+            Ctl::ToSettings | Ctl::Back => self.turn_to(Sheet::Settings),
             Ctl::Looks => self.turn_to(Sheet::Looks),
-            Ctl::Servers => self.turn_to(Sheet::Servers),
-            Ctl::Clean => self.turn_to(Sheet::Clean),
             Ctl::Sweep | Ctl::Pick(_) | Ctl::Tidy | Ctl::Startup | Ctl::Storage => self.clean_activate(c),
             Ctl::Older | Ctl::Newer if self.sheet == Sheet::Servers => self.servers_activate(c),
             Ctl::Visit(_) | Ctl::Halt(_) => self.servers_activate(c),
@@ -802,27 +871,27 @@ impl App {
         self.redraw();
     }
 
-    /// 아래쪽 판을 바꾼다
+    /// 화면을 바꾼다
     fn turn_to(&mut self, sheet: Sheet) {
         self.show_sheet(sheet);
+        self.look_for_eaters();
         self.open_page();
         self.open_servers();
         self.open_clean();
     }
 
-    /// 새 화면에 없는 것에 초점이 있었으면 그 화면을 여닫는 단추나 고른 캐릭터로 옮긴다
+    /// 새 화면에 없는 것에 초점이 있었으면 그 화면의 탭이나, 꾸미기를 여닫는 자리로 옮긴다
     fn show_sheet(&mut self, sheet: Sheet) {
         let was = std::mem::replace(&mut self.sheet, sheet);
+        self.wheel = None; // 이제 보이지 않는 값을 이어서 굴리지 않는다
         if was == Sheet::Looks && sheet != Sheet::Looks {
             self.trouble = None; // 다른 화면에 있을 때 실패했으면 다음에 들어왔을 때 알린다
         }
         if self.focus.is_some_and(|c| !self.enabled(c)) {
             self.focus = Some(match (was, sheet) {
                 (_, Sheet::Looks) => Ctl::Pet(self.s.pet),
-                (Sheet::Looks, _) => Ctl::Looks,
-                (Sheet::Servers, Sheet::Settings) => Ctl::Servers,
-                (Sheet::Clean, Sheet::Settings) => Ctl::Clean,
-                _ => Ctl::Records,
+                (Sheet::Looks, Sheet::Settings) => Ctl::Looks,
+                (_, to) => Ctl::Tab(to),
             });
         }
     }
@@ -843,7 +912,7 @@ impl App {
                 self.calm(down);
                 self.calm_servers(down);
                 self.calm_clean(down);
-                self.focus = down.filter(|c| FOCUS.contains(c));
+                self.focus = down.filter(|c| controls().any(|d| d == *c));
                 if down == Some(Ctl::Value(Field::Threshold)) {
                     self.drag = Some(Drag { from_y: y, from: self.s.rules.threshold, moved: false });
                 }
@@ -930,7 +999,7 @@ impl App {
                 self.calm(None);
                 self.calm_servers(None);
                 self.calm_clean(None);
-                let usable: Vec<Ctl> = FOCUS.into_iter().filter(|&c| self.enabled(c)).collect();
+                let usable: Vec<Ctl> = controls().filter(|&c| self.enabled(c)).collect();
                 let n = usable.len();
                 let at = self.focus.and_then(|f| usable.iter().position(|&c| c == f));
                 let next = match (at, shift) {
@@ -956,7 +1025,8 @@ impl App {
                 }
             }
             VK_ESCAPE if self.edit.is_some() => self.edit = None,
-            VK_ESCAPE if self.sheet != Sheet::Settings => self.turn_to(Sheet::Settings),
+            VK_ESCAPE if self.sheet == Sheet::Looks => self.turn_to(Sheet::Settings),
+            VK_ESCAPE if self.sheet != Sheet::Home => self.turn_to(Sheet::Home),
             VK_ESCAPE => return true,
             _ => {}
         }
@@ -1000,10 +1070,12 @@ impl App {
             }
             // 실패하면 버리고 다음에 새로 만든다
             self.gfx = done.is_ok().then_some(g);
+            hooks::picture("window", b.as_ref());
             self.buffer = b;
             hooks::areas(|| {
-                let all = [Ctl::Minus, Ctl::Plus, Ctl::Entry, Ctl::Minimize, Ctl::Close].into_iter().chain(FOCUS);
-                all.map(|c| (format!("{c:?}"), self.area(c))).collect()
+                let all = [Ctl::Minus, Ctl::Plus, Ctl::Entry, Ctl::Minimize, Ctl::Close].into_iter().chain(controls());
+                let sheet = (format!("Sheet({:?})", self.sheet), Rect::default());
+                all.map(|c| (format!("{c:?}"), self.area(c))).chain([sheet]).collect()
             });
         });
     }
@@ -1015,7 +1087,7 @@ pub fn run(in_tray: bool, stopped_at: Option<String>) -> Result<()> {
     win::register::<Main>(CLASS, WNDCLASS_STYLES(0), Cursor::Arrow, true)?;
     let hwnd = win::create(win::New {
         class: CLASS,
-        title: "자동 부스트",
+        title: "비오리",
         style: WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         extra: WINDOW_EX_STYLE(0),
         at: (CW_USEDEFAULT, CW_USEDEFAULT),
@@ -1112,7 +1184,14 @@ fn show(hwnd: HWND, from_widget: bool) {
         if !was_open {
             // 열 때마다 바닥에서부터 물이 차오른다
             a.knobs = a.switches().map(|on| on as u8 as f32);
+            (a.raised, a.tab_at) = a.stance();
             a.water.refill();
+            a.home.stale();
+            // 숨어 있는 동안 끝난 부스트를 이제 와서 흉내 내지 않는다
+            a.actor.settle();
+            if a.boosting {
+                a.actor.begin();
+            }
         }
     });
     // 다 그린 뒤에 보여서 흰 화면이 번쩍이지 않게 한다
@@ -1128,6 +1207,8 @@ fn show(hwnd: HWND, from_widget: bool) {
     }
     app(|a| {
         a.pulse();
+        a.look_for_eaters();
+        a.open_servers();
         a.animate();
     });
 }
@@ -1136,7 +1217,7 @@ fn hide(hwnd: HWND) {
     win::show(hwnd, SW_HIDE);
     app(|a| {
         a.commit();
-        a.show_sheet(Sheet::Settings);
+        a.show_sheet(Sheet::Home);
         a.hover = None;
         a.buffer = None;
         if !a.widget.shown {
@@ -1179,7 +1260,7 @@ fn menu(hwnd: HWND, from: HWND) {
     }
     m.add(MF_STRING, 1, if on { "끄기" } else { "켜기" });
     m.add(gray(busy), 2, "지금 부스트");
-    m.add(MF_STRING, 3, "설정 열기");
+    m.add(MF_STRING, 3, "비오리 열기");
     m.line();
     m.add(check(widget), 5, "작은 위젯 보이기");
     m.fold(gray(!widget), "위젯 크기", sizes);
@@ -1275,6 +1356,7 @@ fn window(m: &Message) -> Option<LRESULT> {
                 a.show_widget();
                 a.measure();
                 a.look_for_servers();
+                a.look_for_eaters();
                 a.switch_if_idle(); // 새 버전을 받았을 때 위젯을 누르고 있었으면 놓은 뒤에 바꾼다
             }
             CHECK => a.check(),
@@ -1377,7 +1459,7 @@ fn window(m: &Message) -> Option<LRESULT> {
         }
         WM_APP_TRAY => {
             match l.0 as u32 & 0xFFFF {
-                NIN_SELECT => show(hwnd, false),
+                NIN_SELECT | NIN_BALLOONUSERCLICK => show(hwnd, false),
                 WM_CONTEXTMENU => menu(hwnd, hwnd),
                 WM_MOUSEMOVE => {
                     app(|a| a.measure());

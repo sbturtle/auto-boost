@@ -39,7 +39,7 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
     Color { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b), a: m(a.a, b.a) }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -105,10 +105,14 @@ pub enum Font {
     Tiny,
     /// 앱 이름
     Name,
+    /// 부스트나 정리를 마친 결과
+    Result,
+    /// 그래프의 눈금
+    Axis,
 }
 
 /// 굵기, 크기, 글자 사이
-const STYLES: [(i32, f32, f32); 11] = [
+const STYLES: [(i32, f32, f32); 13] = [
     (700, 84.0, -3.4),
     (600, 34.0, 0.0),
     (700, 17.0, -0.2),
@@ -120,12 +124,15 @@ const STYLES: [(i32, f32, f32); 11] = [
     (600, 17.0, 0.0),
     (600, 12.5, -0.1),
     (600, 15.0, 0.0),
+    (700, 21.0, -0.4),
+    (500, 11.5, 0.0),
 ];
 
 #[derive(Clone, Copy)]
 pub enum Align {
     Left,
     Center,
+    Right,
 }
 
 // ---------------------------------------------------------------- 그리기
@@ -390,15 +397,9 @@ impl Gfx {
     pub fn moved(&self, at: (f32, f32), tilt: f32, (w, h): (f32, f32), draw: impl FnOnce()) {
         let (mut was, (sin, cos)) = (Matrix3x2::identity(), tilt.sin_cos());
         unsafe { self.target.GetTransform(&mut was) };
-        let z = was.M11; // 화면 배율. 그 밖에는 옮기기만 한다.
-        let new = Matrix3x2 {
-            M11: z * w * cos,
-            M12: z * w * sin,
-            M21: -z * h * sin,
-            M22: z * h * cos,
-            M31: was.M31 + z * at.0,
-            M32: was.M32 + z * at.1,
-        };
+        let here = Matrix3x2 { M11: w * cos, M12: w * sin, M21: -h * sin, M22: h * cos, M31: at.0, M32: at.1 };
+        // 이미 옮긴 곳 안에서 또 옮길 수 있게 겹쳐 곱한다
+        let new = here * was;
         unsafe { self.target.SetTransform(&new) };
         draw();
         unsafe { self.target.SetTransform(&was) };
@@ -519,12 +520,25 @@ impl Gfx {
 
     /// 도형 안쪽에만 그린다. 물에 잠긴 글자의 색을 바꾸는 데 쓴다.
     pub fn inside(&self, p: &Path, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.layer(Some(p), 1.0, draw)
+    }
+
+    /// 여러 개를 겹쳐 그린 것을 한 덩어리로 흐리게 한다. `shown` 이 0 이면 그리지 않는다.
+    pub fn faded(&self, shown: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        match shown {
+            s if s <= 0.0 => Ok(()),
+            s if s >= 1.0 => draw(),
+            s => self.layer(None, s, draw),
+        }
+    }
+
+    fn layer(&self, mask: Option<&Path>, opacity: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut layer = D2D1_LAYER_PARAMETERS {
             contentBounds: self.dirty.get().d2d(),
-            geometricMask: ManuallyDrop::new(Some(p.0.clone())),
+            geometricMask: ManuallyDrop::new(mask.map(|p| p.0.clone())),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
-            opacity: 1.0,
+            opacity,
             opacityBrush: ManuallyDrop::new(None),
             layerOptions: D2D1_LAYER_OPTIONS_NONE,
         };
@@ -585,6 +599,7 @@ impl Gfx {
             let _ = l.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
             self.target.DrawTextLayout(pt((r.x, r.y)), l, self.ink(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
@@ -608,6 +623,23 @@ fn ready(slot: &mut Option<Buffer>, size: (i32, i32)) -> Result<&Buffer> {
     slot.as_ref().ok_or_else(windows::core::Error::empty)
 }
 
+/// 창 없이 그려서 픽셀(파랑, 초록, 빨강, 투명도)을 돌려준다
+#[cfg(test)]
+pub fn sketch(size: (i32, i32), dpi: u32, draw: impl FnOnce(&Gfx) -> Result<()>) -> Vec<u8> {
+    let (g, b) = (Gfx::new().unwrap(), Buffer::new(size).unwrap());
+    g.render(&b, RECT { left: 0, top: 0, right: size.0, bottom: size.1 }, dpi, |g| {
+        unsafe { g.target.Clear(None) };
+        draw(g)
+    })
+    .unwrap();
+    let mut s = DIBSECTION::default();
+    unsafe {
+        let _ = GdiFlush();
+        GetObjectW(b.bmp.into(), size_of::<DIBSECTION>() as i32, Some(&mut s as *mut _ as _));
+        std::slice::from_raw_parts(s.dsBm.bmBits as *const u8, (size.0 * size.1 * 4) as usize).to_vec()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// 글꼴에 없는 글자를 문구에 넣으면 그 글자만 다른 글꼴로 나온다
@@ -618,6 +650,9 @@ mod tests {
             include_str!("ui.rs"),
             include_str!("ui/page.rs"),
             include_str!("ui/view.rs"),
+            include_str!("ui/home.rs"),
+            include_str!("ui/options.rs"),
+            include_str!("ui/tabs.rs"),
             include_str!("ui/widget.rs"),
             include_str!("ui/looks.rs"),
             include_str!("ui/servers.rs"),
