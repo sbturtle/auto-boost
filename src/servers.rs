@@ -218,22 +218,31 @@ struct Runner {
     flags: &'static str,
     /// 값을 다음 낱말로 따로 받는 옵션
     valued: &'static str,
+    /// 바로 다음 낱말이 무엇이든 서버의 파일인 옵션
+    last: &'static str,
 }
 
 const RUNNERS: [Runner; 8] = [
     Runner {
         names: "node",
         first: "",
-        flags: "--watch --inspect --inspect=* --no-warnings --enable-source-maps --max-old-space-size=* --env-file=*",
-        valued: "-r --require --import",
+        flags: "--watch --inspect* --no-warnings --enable-source-maps --max-* --env-file=*",
+        valued: "-r --require --import --inspect-port",
+        last: "",
     },
-    Runner { names: "bun", first: "run", flags: "--watch --hot", valued: "" },
-    Runner { names: "deno", first: "run serve", flags: "-A --watch --allow-*", valued: "" },
-    Runner { names: "java javaw", first: "", flags: "-jar -server -ea -X* -D*", valued: "-cp -classpath --class-path" },
-    Runner { names: "python python3 pythonw py", first: "", flags: "-u -B -E -s -3*", valued: "-X -W" },
-    Runner { names: "dotnet", first: "exec", flags: "", valued: "" },
-    Runner { names: "php", first: "", flags: "", valued: "-S -t" },
-    Runner { names: "ruby perl", first: "", flags: "", valued: "" },
+    Runner { names: "bun", first: "run", flags: "--watch --hot", valued: "", last: "" },
+    Runner { names: "deno", first: "run serve", flags: "-A --watch --allow-*", valued: "", last: "" },
+    Runner {
+        names: "java javaw",
+        first: "",
+        flags: "-server -ea -X* -D*",
+        valued: "-cp -classpath --class-path",
+        last: "-jar",
+    },
+    Runner { names: "python python3 pythonw py", first: "", flags: "-u -B -E -s -3*", valued: "-X -W", last: "" },
+    Runner { names: "dotnet", first: "exec", flags: "", valued: "", last: "" },
+    Runner { names: "php", first: "", flags: "", valued: "-S -t", last: "" },
+    Runner { names: "ruby perl", first: "", flags: "", valued: "", last: "" },
 ];
 
 /// 실행기에 맨 먼저 적은 것이 정말 있는 파일의 전체 경로면 그것이 서버의 파일이다.
@@ -249,12 +258,18 @@ fn script<'a>(words: &'a [String], exists: &dyn Fn(&Path) -> bool) -> Option<&'a
     args.next_if(|w| has(runner.first, w));
     loop {
         let w = args.next()?;
-        if has(runner.valued, w) {
+        let file = if has(runner.last, w) {
+            args.next()?
+        } else if has(runner.valued, w) {
             args.next()?;
-        } else if !has(runner.flags, w) {
-            let path = Path::new(w);
-            return (path.is_absolute() && exists(path)).then_some(w);
-        }
+            continue;
+        } else if has(runner.flags, w) {
+            continue;
+        } else {
+            w
+        };
+        let path = Path::new(file);
+        return (path.is_absolute() && exists(path)).then_some(file);
     }
 }
 
@@ -269,6 +284,10 @@ fn title(
     let own = |path: &str| own(path, theirs) && home.is_none_or(|h| !path.eq_ignore_ascii_case(h));
     if let Some(f) = folder.filter(|f| own(f)) {
         return project(f);
+    }
+    // 따옴표가 이렇게 겹치면 낱말을 잘못 나눌 수 있고, 그러면 서버에 넘긴 값을 파일로 잘못 볼 수 있다
+    if command.contains(r#"\""#) || command.contains(r#""""#) {
+        return None;
     }
     let words = words(&command.replace('/', "\\"));
     let file = script(&words, exists)?;
@@ -565,6 +584,8 @@ mod tests {
             r"java -Xmx1g -cp C:\lib\a.jar -Dkey=1 -jar C:\work\serve.js",
             r#""C:\Program Files\deno\deno.exe" run --allow-net=:80 C:\work\serve.js"#,
             "bun C:/work/serve.js",
+            r"node --inspect --inspect-port=9230 C:\work\serve.js",
+            r"node --inspect-port 9230 C:\work\serve.js",
             r"python -u -X dev C:\work\serve.js",
             r"py -3.12 C:\work\serve.js",
             r"php -S localhost:80 C:\work\serve.js",
@@ -586,6 +607,10 @@ mod tests {
             r"node --eval=1 C:\work\x.js",
             r"node -pe 1 C:\work\x.js",
             r"node --print=1 C:\work\x.js",
+            r#"node -r "" C:\work\serve.js C:\work\x.js"#,
+            r#"node -r "a\" C:\work\serve.js" C:\work\x.js"#,
+            r"java -jar -Dapp.jar C:\work\x.js",
+            r"java -jar -cp C:\work\a.jar C:\work\x.js",
             r"node - C:\work\x.js",
             r"php -r 1 C:\work\x.js",
             r"bun run run C:\work\x.js",

@@ -1,5 +1,6 @@
 //! 메모리·CPU·시각·레지스트리 같은 Windows 쪽 작은 도우미.
 
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
@@ -107,7 +108,16 @@ pub fn free_space() -> Option<(char, u64)> {
 
 /// 이름을 바꾼다. `fs::rename` 과 달리 `to` 에 이미 무엇이 있으면 덮어쓰지 않고 false.
 pub fn rename_new(from: &Path, to: &Path) -> bool {
-    let (from, to) = (HSTRING::from(from.as_os_str()), HSTRING::from(to.as_os_str()));
+    // 260자가 넘는 경로는 앞에 표시를 붙여야 받아 준다. `fs` 의 함수들도 이렇게 한다.
+    let long = |path: &Path| {
+        let full = std::path::absolute(path).ok()?;
+        let disk =
+            matches!(full.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+        let mut name = OsString::from(if disk { r"\\?\" } else { "" });
+        name.push(full);
+        Some(HSTRING::from(name))
+    };
+    let (Some(from), Some(to)) = (long(from), long(to)) else { return false };
     unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }.is_ok()
 }
 

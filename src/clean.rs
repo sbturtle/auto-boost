@@ -247,7 +247,7 @@ fn remove(home: &Path, path: &Path, fit: &dyn Fn(SystemTime) -> bool) -> Option<
     let id = std::process::id();
     let mut names = (0u32..).map(|i| place.join(format!("{ASIDE}{id}.{i}")));
     let aside = names.find(|p| fs::symlink_metadata(p).is_err())?;
-    let _ = fs::create_dir(&temp); // 임시 폴더를 다른 곳으로 바꾼 PC 에는 없을 수 있다
+    let _ = fs::create_dir(&temp); // 임시 폴더를 다른 곳으로 바꾼 PC에는 없을 수 있다
     let _place = road(home, &aside)?;
     // 폴더는 안의 파일을 누가 열어 두었으면 옮길 수 없고, 무엇이든 옮기고 나면 남이 찾아 들어올 수 없다.
     // 그러니 옮긴 뒤에 한 번 더 보면, 옮기기 바로 전에 쓴 것까지 알 수 있다.
@@ -618,6 +618,22 @@ mod tests {
             assert_eq!(fs::read(if folder { old.join("old") } else { old }).unwrap(), [7; 4]);
             assert!(if folder { !path.join("old").exists() } else { fs::read(&path).unwrap() == "새것".as_bytes() });
         }
+    }
+
+    #[test]
+    fn 경로가_길어도_지우고_돌려놓는다() {
+        let r = Room::new("long");
+        let deep = format!("claude/{}/{}", "가".repeat(120), "나".repeat(120));
+        let (one, folder) = (r.put(&"다".repeat(250), 3), r.0.join("Temp").join(&deep));
+        r.put(&format!("{deep}/in/x"), 4);
+        assert!(one.as_os_str().len() > 260 && folder.as_os_str().len() > 260);
+        for path in [&one, &folder] {
+            let last = std::cell::Cell::new(true);
+            assert_eq!(remove(&r.0, path, &|_| last.replace(false)), None); // 옮긴 뒤에 쓴 것을 알았다
+            assert!(path.exists() && !last.get());
+        }
+        assert_eq!(r.sweep(8), (7, 0));
+        assert!(!one.exists() && !folder.exists());
     }
 
     #[test]
