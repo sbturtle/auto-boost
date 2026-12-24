@@ -122,7 +122,7 @@ impl App {
 
     /// 고르는 창은 상태를 놓은 뒤에 띄운다
     fn ask(&self, what: Ask) {
-        let _ = unsafe { PostMessageW(self.hwnd, WM_APP_ASK, WPARAM(what as usize), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_APP_ASK, WPARAM(what as usize), LPARAM(0)) };
     }
 
     // --- 그리기 ---

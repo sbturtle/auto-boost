@@ -136,7 +136,7 @@ fn wipe(f: &Path) {
 /// 떠 있는 자동 부스트의 창, 프로세스 번호, 실행 파일
 fn windows() -> Vec<(HWND, u32, PathBuf)> {
     let (mut all, mut last) = (vec![], HWND::default());
-    while let Ok(h) = unsafe { FindWindowExW(None, last, ui::CLASS, None) } {
+    while let Ok(h) = unsafe { FindWindowExW(None, Some(last), ui::CLASS, None) } {
         last = h;
         let pid = sys::window_pid(h);
         if let Some(exe) = sys::image_file(pid).map(PathBuf::from).filter(|exe| is_ours(exe)) {
@@ -164,7 +164,7 @@ fn close(h: HWND, pid: u32) {
     unsafe {
         let process = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid);
         // 닫기(WM_CLOSE)는 트레이로 숨기기만 한다. 이 메시지를 받으면 1.0.0 부터 모든 버전이 트레이 아이콘을 치우고 끝난다.
-        let _ = PostMessageW(h, WM_DESTROY, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(h), WM_DESTROY, WPARAM(0), LPARAM(0));
         let Ok(process) = process else { return sleep(Duration::from_secs(1)) };
         if WaitForSingleObject(process, 5_000) != WAIT_OBJECT_0 {
             let _ = TerminateProcess(process, 0);

@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub fn icon(id: u16, size: i32) -> HICON {
     unsafe {
         let me: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
-        LoadImageW(me, PCWSTR(id as usize as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+        LoadImageW(Some(me), PCWSTR(id as usize as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
             .map(|h| HICON(h.0))
             .unwrap_or_default()
     }

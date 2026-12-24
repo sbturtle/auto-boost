@@ -161,11 +161,11 @@ unsafe fn ask(owner: HWND) -> Result<HSTRING> {
     d.SetTitle(w!("위젯에 띄울 그림 고르기"))?;
     d.SetFileTypes(&kinds)?;
     d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_DONTADDTORECENT)?;
-    d.Show(owner)?;
+    d.Show(Some(owner))?;
     let name = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
     let path = HSTRING::from_wide(name.as_wide());
     CoTaskMemFree(Some(name.0 as _));
-    path
+    Ok(path)
 }
 
 /// 탐색기의 미리 보기 그림을 받아 온다. 사진의 방향과 여러 파일 형식을 Windows가 알아서 맞춰 준다.
@@ -173,7 +173,7 @@ unsafe fn read(path: &HSTRING) -> Result<Option<Picture>> {
     let maker: IShellItemImageFactory = SHCreateItemFromParsingName(path, None)?;
     let bmp = maker.GetImage(SIZE { cx: SIDE, cy: SIDE }, SIIGBF_THUMBNAILONLY)?;
     let mut size = BITMAP::default();
-    GetObjectW(bmp, size_of::<BITMAP>() as i32, Some(&mut size as *mut _ as _));
+    GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut size as *mut _ as _));
     let (w, h) = (size.bmWidth, size.bmHeight.abs());
     let mut info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -190,7 +190,7 @@ unsafe fn read(path: &HSTRING) -> Result<Option<Picture>> {
     let dc = CreateCompatibleDC(None);
     let got = GetDIBits(dc, bmp, 0, h as u32, Some(pixels.as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
     let _ = DeleteDC(dc);
-    let _ = DeleteObject(bmp);
+    let _ = DeleteObject(bmp.into());
     if got == 0 {
         return Ok(None);
     }

@@ -19,10 +19,12 @@ path = "src/bin/uninstall.rs"
 # 자동 시험용: 1분을 1초로 줄이고 가짜 메모리 값을 쓴다(src/hooks.rs). 배포용 빌드에는 넣지 않는다.
 test-hooks = []
 
+[dependencies]
+windows-numerics = "0.3" # Direct2D 의 점과 행렬
+
 [dependencies.windows]
-version = "0.58"
+version = "0.62"
 features = [
-  "Foundation_Numerics",
   "Wdk_System_SystemInformation",
   "Win32_Foundation",
   "Win32_Graphics_Direct2D",

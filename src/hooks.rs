@@ -105,7 +105,7 @@ mod on {
         let mut s = DIBSECTION::default();
         unsafe {
             let _ = GdiFlush();
-            GetObjectW(of.bmp, size_of::<DIBSECTION>() as i32, Some(&mut s as *mut _ as _));
+            GetObjectW(of.bmp.into(), size_of::<DIBSECTION>() as i32, Some(&mut s as *mut _ as _));
         }
         let b = &s.dsBm;
         let pixels =

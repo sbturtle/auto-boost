@@ -38,7 +38,7 @@ pub fn app() -> windows::core::Result<()> {
             // 이미 떠 있으면 그 창을 보여주고 끝낸다
             if let (false, Ok(h)) = (in_tray, FindWindowW(ui::CLASS, None)) {
                 let _ = AllowSetForegroundWindow(sys::window_pid(h));
-                let _ = PostMessageW(h, ui::WM_APP_SHOW, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(h), ui::WM_APP_SHOW, WPARAM(0), LPARAM(0));
             }
             return Ok(());
         }

@@ -105,7 +105,7 @@ impl App {
     }
 
     fn redraw(&self) {
-        let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
 
     fn asks(&self) -> bool {
@@ -141,7 +141,7 @@ impl App {
         std::thread::spawn(move || {
             let closed = remove(&places);
             let _ = to.send((closed, find(&places)));
-            let _ = unsafe { PostMessageW(HWND(hwnd as _), WM_APP_DONE, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_APP_DONE, WPARAM(0), LPARAM(0)) };
         });
         self.redraw();
         false
@@ -314,7 +314,8 @@ pub fn run() -> Result<()> {
         // 띄울 화면에 먼저 만들어야 그 화면의 배율을 알 수 있다
         let name = w!("자동 부스트 지우기");
         let none = WINDOW_EX_STYLE(0);
-        let hwnd = CreateWindowExW(none, class, name, STYLE, area.left, area.top, 100, 100, None, None, me, None)?;
+        let hwnd =
+            CreateWindowExW(none, class, name, STYLE, area.left, area.top, 100, 100, None, None, Some(me), None)?;
         let (dpi, (w, h)) = fit(hwnd, hooks::dpi().unwrap_or_else(|| GetDpiForWindow(hwnd)), &area);
         let (x, y) = ((area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2);
         let _ = SetWindowPos(hwnd, None, x, y.max(area.top), w, h, SWP_NOZORDER | SWP_NOACTIVATE);

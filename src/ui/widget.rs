@@ -134,7 +134,7 @@ impl Widget {
         let make = |style: WINDOW_EX_STYLE, owner: Option<HWND>| unsafe {
             let style = style | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             let name = w!("자동 부스트 위젯");
-            CreateWindowExW(style, class, name, WS_POPUP, 0, 0, 0, 0, owner.unwrap_or_default(), None, me, None)
+            CreateWindowExW(style, class, name, WS_POPUP, 0, 0, 0, 0, owner, None, Some(me), None)
         };
         unsafe {
             RegisterClassExW(&WNDCLASSEXW {
@@ -245,7 +245,7 @@ fn id_of(m: HMONITOR) -> u32 {
         let mut n = 0;
         while EnumDisplayDevicesW(PCWSTR(i.szDevice.as_ptr()), n, &mut d, EDD_GET_DEVICE_INTERFACE_NAME).as_bool() {
             // 떼어 낸 모니터도 목록에 남아 있을 수 있어서 켜진 것을 찾는다
-            if d.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 && d.DeviceID[0] != 0 {
+            if d.StateFlags.contains(DISPLAY_DEVICE_ACTIVE) && d.DeviceID[0] != 0 {
                 return hash(&d.DeviceID);
             }
             n += 1;
@@ -449,7 +449,7 @@ impl App {
 
     /// 창이 위젯을 가리는 자리에 있으면 비키게 한다
     fn ask_room(&self) {
-        let _ = unsafe { PostMessageW(self.hwnd, WM_APP_ROOM, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_APP_ROOM, WPARAM(0), LPARAM(0)) };
     }
 
     /// 그 화면 안에서 `at` 에 가장 가까운 곳에 놓는다
@@ -525,7 +525,7 @@ impl App {
             }
             p.moved = true;
             if !p.part.is_edge() {
-                unsafe { SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default()) };
+                unsafe { SetCursor(LoadCursorW(None, IDC_SIZEALL).ok()) };
             }
         }
         if p.part.is_edge() {
@@ -768,7 +768,7 @@ extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 part(x, y).is_edge()
             });
             let id = if edge == Some(true) { IDC_SIZEWE } else { IDC_HAND };
-            unsafe { SetCursor(LoadCursorW(None, id).unwrap_or_default()) };
+            unsafe { SetCursor(LoadCursorW(None, id).ok()) };
             return LRESULT(1);
         }
         WM_MOUSELEAVE => {

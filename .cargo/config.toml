@@ -1,0 +1,8 @@
+# 배포용 빌드(MSVC)에만 적용된다
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  # 함수 주소를 바꿔치기해 엉뚱한 코드를 실행시키는 공격을 Windows 가 막게 한다(Control Flow Guard)
+  "-Ccontrol-flow-guard",
+  # Visual C++ 재배포 패키지가 없는 PC 에서도 실행되게 한다
+  "-Ctarget-feature=+crt-static",
+]

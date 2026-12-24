@@ -51,6 +51,10 @@ fn pack(exe: &str, name: &str, icons: &[&str]) {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join(format!("{exe}.o"));
     fs::write(&out, coff(res)).unwrap();
     println!("cargo:rustc-link-arg-bin={exe}={}", out.display());
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // 매니페스트는 위에서 넣었으니, 링커가 따로 만들지 않게 한다
+        println!("cargo:rustc-link-arg-bin={exe}=/MANIFEST:NO");
+    }
 }
 
 fn w16(b: &mut Vec<u8>, v: u16) {
