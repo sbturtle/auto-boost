@@ -80,8 +80,8 @@ impl App {
                 self.changed();
             }
             Ctl::Sweep => {
-                let bin = self.clean.chosen(Kind::Bin) && self.clean.survey.is_some_and(|s| s.of(Kind::Bin) > 0);
-                if bin && !sure {
+                // 휴지통이 비어 있었더라도 잰 뒤에 버린 것이 있을 수 있어서 늘 묻는다
+                if self.clean.chosen(Kind::Bin) && !sure {
                     self.clean.sure = true;
                     return;
                 }
@@ -153,7 +153,8 @@ impl App {
             _ if browser => format!("{freed} · 브라우저를 닫으면 캐시도 비워요"),
             n => format!("{freed} · 쓰는 중인 {n}개는 남겼어요"),
         });
-        if kinds.contains(&Kind::Temp) {
+        // 하나만 정리했는데 날짜를 적으면, 알아서 정리할 때 나머지까지 함께 미뤄진다
+        if Kind::SAFE.iter().all(|k| kinds.contains(k)) {
             self.s.tidied = Some(sys::today());
         }
         self.changed();
@@ -220,7 +221,10 @@ impl App {
             Some(p) if p.size == 0 => {
                 ("페이징 파일 꺼짐".to_string(), ("메모리가 모자라면 앱이 꺼질 수 있어요. 켜 두세요", t.bad))
             }
-            Some(p) if p.promised >= 90.0 => (name(p.size), ("거의 다 찼어요. 쓰지 않는 앱을 닫아 주세요", t.bad)),
+            Some(p) if p.promised >= 90.0 => {
+                // 껐다 켜면 Windows 는 속의 메모리를 그대로 이어 쓸 수 있다(빠른 시작). 다시 시작해야 모두 비워진다.
+                (name(p.size), ("메모리 한도에 가까워요. 앱을 닫거나 PC를 다시 시작해 주세요", t.bad))
+            }
             Some(p) => (name(p.size), ("메모리가 모자랄 때 써요. 그대로 두는 것이 좋아요", t.sub)),
         };
         self.draw_item(g, PAGING.mid().1, &name, about);

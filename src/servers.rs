@@ -9,6 +9,7 @@ use crate::process::{command, everyone, folder, marked, path_of, ports, seconds_
 use crate::win;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -66,6 +67,8 @@ pub struct Seen {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Stopped {
     Done,
+    /// 끄기 전에 이미 꺼져 있었다
+    Gone,
     /// 껐지만 다른 프로그램이 곧바로 다시 켰다
     Back,
     /// Windows 가 끄지 못하게 막았다
@@ -206,13 +209,26 @@ fn project(path: &str) -> Option<String> {
 }
 
 /// 무슨 프로젝트의 서버인지. 일하는 폴더를 먼저 보고, 알 수 없으면 켤 때 쓴 명령에서 찾는다.
-fn title(folder: Option<&str>, command: &str, theirs: &[String], home: Option<&str>) -> Option<String> {
+/// 명령에는 비밀번호가 들어 있을 수 있으므로, 정말 있는 파일(`exists`)의 경로만 이름으로 쓴다.
+fn title(
+    folder: Option<&str>,
+    command: &str,
+    theirs: &[String],
+    home: Option<&str>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<String> {
     let own = |path: &str| own(path, theirs) && home.is_none_or(|h| !path.eq_ignore_ascii_case(h));
     if let Some(f) = folder.filter(|f| own(f)) {
         return project(f);
     }
     let words = words(&command.replace('/', "\\"));
-    let args = words.get(1..).unwrap_or_default();
+    let there = |w: &&String| {
+        let path = Path::new(folder.unwrap_or_default()).join(w);
+        // 네트워크 경로는 물어보는 것만으로 다른 PC 에 접속한다
+        let far = path.to_string_lossy().starts_with(r"\\");
+        !w.starts_with('-') && path.is_absolute() && !far && exists(&path)
+    };
+    let args: Vec<&String> = words.iter().skip(1).filter(there).collect();
     let modules = args.iter().find_map(|w| w.split_once(r"\node_modules\").map(|w| w.0).filter(|f| own(f)));
     // 도구를 따로 설치해서 켠 것은 도구 이름이 프로젝트 이름이다
     let tool = || {
@@ -295,11 +311,16 @@ impl Finder {
         if let Some(fake) = hooks::servers() {
             return fake;
         }
-        let mut open: BTreeMap<u32, Vec<Port>> = BTreeMap::new();
-        for p in ports().into_iter().filter(|p| hooks::may_see(p.pid)) {
-            open.entry(p.pid).or_default().push(p);
-        }
+        // 프로그램을 먼저 본다. 그 사이에 번호의 주인이 바뀌어도 포트와 엮이는 것은 이미 꺼진 쪽이라, 엉뚱한 것을 끄지 않는다.
         let (all, windowed) = (everyone(), win::owners());
+        let mut open: BTreeMap<u32, Vec<Port>> = BTreeMap::new();
+        let mut users: HashMap<u16, HashSet<u32>> = HashMap::new();
+        for p in ports() {
+            users.entry(p.number).or_default().insert(p.pid);
+            if hooks::may_see(p.pid) {
+                open.entry(p.pid).or_default().push(p);
+            }
+        }
         let by: HashMap<u32, &Process> = all.iter().map(|p| (p.pid, p)).collect();
         self.known.retain(|(pid, born), _| by.get(pid).is_some_and(|p| p.born == *born));
 
@@ -328,7 +349,7 @@ impl Finder {
                     pid,
                     born: p.born,
                     ports: ports.to_vec(),
-                    link: a.web.then(|| link(ports[0], &open)),
+                    link: a.web.then(|| link(ports[0], &open, users[&ports[0]].len() > 1)),
                     name: a.name.clone(),
                     kind: a.kind,
                     by: a.by.clone(),
@@ -358,7 +379,7 @@ fn about(p: &Process, by: &HashMap<u32, &Process>, windowed: &HashSet<u32>, name
         return None;
     }
     let home = std::env::var("USERPROFILE").ok();
-    let title = title(folder(p.pid).as_deref(), &command, &theirs(), home.as_deref());
+    let title = title(folder(p.pid).as_deref(), &command, &theirs(), home.as_deref(), &|p| p.is_file());
     if title.is_none() && part(p, by, windowed) {
         return None;
     }
@@ -375,13 +396,18 @@ fn about(p: &Process, by: &HashMap<u32, &Process>, windowed: &HashSet<u32>, name
     Some(About { name, kind, web, by })
 }
 
-/// 브라우저로 열 주소
-fn link(port: u16, open: &[Port]) -> String {
+/// 브라우저로 열 주소. 같은 번호를 다른 프로그램도 쓰고 있으면(`shared`) localhost 가 어느 쪽인지 알 수 없어서 주소를 그대로 적는다.
+fn link(port: u16, open: &[Port], shared: bool) -> String {
     let at: Vec<IpAddr> = open.iter().filter(|p| p.number == port).map(|p| p.at).collect();
     let usual = |ip: &IpAddr| ip.is_unspecified() || ["127.0.0.1", "::1"].contains(&ip.to_string().as_str());
-    match at.first() {
-        Some(ip) if !at.iter().any(usual) && ip.is_ipv6() => format!("http://[{ip}]:{port}"),
-        Some(ip) if !at.iter().any(usual) => format!("http://{ip}:{port}"),
+    // 모든 주소로 받는 것보다 한 주소로만 받는 것이 이긴다
+    match at.iter().min_by_key(|ip| ip.is_unspecified()) {
+        Some(ip) if shared || !at.iter().any(usual) => match ip {
+            IpAddr::V4(ip) if ip.is_unspecified() => format!("http://127.0.0.1:{port}"),
+            IpAddr::V4(ip) => format!("http://{ip}:{port}"),
+            IpAddr::V6(ip) if ip.is_unspecified() => format!("http://[::1]:{port}"),
+            IpAddr::V6(ip) => format!("http://[{ip}]:{port}"),
+        },
         _ => format!("http://localhost:{port}"),
     }
 }
@@ -409,18 +435,22 @@ fn family<'a>(p: &'a Process, all: &'a [Process], windowed: &HashSet<u32>, me: u
 /// 서버를 끈다. 다시 켜지는지까지 보느라 몇 초 걸린다.
 pub fn stop(s: &Server) -> Stopped {
     let all = everyone();
-    let Some(p) = all.iter().find(|p| (p.pid, p.born) == (s.pid, s.born)) else { return Stopped::Done };
+    let Some(p) = all.iter().find(|p| (p.pid, p.born) == (s.pid, s.born)) else { return Stopped::Gone };
     if !s.can_stop() || !hooks::may_see(s.pid) {
         return Stopped::Denied;
     }
     let holding =
         || -> HashSet<u32> { ports().iter().filter(|q| s.ports.contains(&q.number)).map(|q| q.pid).collect() };
-    let before = holding();
     // 먼저 모두 열어 두어야, 끄는 사이에 번호가 다른 프로그램에 돌아가지 않는다
     let open = |p: &&Process| Running::open(p.pid).filter(|r| r.born() == Some(p.born));
     let family = family(p, &all, &win::owners(), std::process::id());
     let Some(server) = open(&family[0]) else { return Stopped::Denied };
     let others: Vec<Running> = family[1..].iter().filter_map(open).collect();
+    // 화면에 보인 포트를 지금도 이 프로그램이 열어 두고 있을 때만 끈다
+    let before = holding();
+    if !before.contains(&s.pid) {
+        return Stopped::Gone;
+    }
     server.kill();
     others.iter().for_each(Running::kill);
     if !server.ends_within(5_000) {
@@ -465,7 +495,9 @@ mod tests {
     #[test]
     fn 프로젝트_이름을_찾는다() {
         let theirs = [r"c:\windows".to_string(), r"c:\program files".into(), r"c:\users\me\appdata".into()];
-        let of = |folder: Option<&str>, command: &str| title(folder, command, &theirs, Some(r"C:\Users\me"));
+        let of = |folder: Option<&str>, command: &str| {
+            title(folder, command, &theirs, Some(r"C:\Users\me"), &|p| !p.ends_with("secret.js"))
+        };
         assert_eq!(of(Some(r"C:\work\my-shop"), "").as_deref(), Some("my-shop"));
         assert_eq!(of(Some(r"C:\work\my-shop\backend"), "").as_deref(), Some("my-shop/backend"));
         assert_eq!(of(Some(r"C:\Users\me\.t3\worktrees\feat-x"), "").as_deref(), Some("feat-x"));
@@ -484,8 +516,17 @@ mod tests {
         let tool = r"node C:\Users\me\AppData\Roaming\npm\node_modules\@team\proxy\dist\cli.js start";
         assert_eq!(of(None, tool).as_deref(), Some("proxy"));
         assert_eq!(of(None, &tool.replace(r"@team\", "")).as_deref(), Some("proxy"));
-        assert_eq!(of(None, "node --token=secret"), None); // 알 수 없을 때 명령을 대신 보이지 않는다
-                                                           // 이름이 비슷할 뿐인 폴더는 Windows 폴더가 아니다
+        // 알 수 없을 때 명령을 대신 보이지 않는다
+        let home = Some(r"C:\Users\me");
+        for hidden in
+            ["--token=secret", "--token=x.js", "--token secret.js", r"--key=C:\node_modules\x", r"\\pc\a\x.js"]
+        {
+            assert_eq!(of(home, &format!("node {hidden}")), None, "{hidden}");
+            assert_eq!(of(None, &format!("node {hidden}")), None, "{hidden}");
+        }
+        assert_eq!(of(home, "node --token secret.js serve.js").as_deref(), Some("serve.js"));
+        assert_eq!(of(None, "node serve.js"), None); // 어느 폴더의 파일인지 모른다
+                                                     // 이름이 비슷할 뿐인 폴더는 Windows 폴더가 아니다
         assert_eq!(of(Some(r"C:\Windows-tools"), "").as_deref(), Some("Windows-tools"));
     }
 
@@ -553,16 +594,49 @@ mod tests {
     }
 
     #[test]
+    fn 포트를_열고_있지_않으면_끄지_않는다() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let born = Running::open(child.id()).unwrap().born().unwrap();
+        // 이 포트는 우리가 열어 두었다
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ports = vec![listen.local_addr().unwrap().port()];
+        let s = |born| Server {
+            pid: child.id(),
+            born,
+            ports: ports.clone(),
+            link: None,
+            name: "x".into(),
+            kind: None,
+            by: By::Shell,
+            age: 0,
+        };
+        let how = [stop(&s(born)), stop(&s(born - 1))];
+        let alive = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((how, alive), ([Stopped::Gone; 2], true));
+    }
+
+    #[test]
     fn 여는_주소를_만든다() {
         let at = |ip: &str| Port { number: 3000, pid: 1, at: ip.parse().unwrap() };
-        for (ips, want) in [
-            (&["0.0.0.0"][..], "http://localhost:3000"),
-            (&["::"], "http://localhost:3000"),
-            (&["192.168.0.2", "127.0.0.1"], "http://localhost:3000"),
-            (&["127.0.0.3"], "http://127.0.0.3:3000"),
-            (&["fe80::1"], "http://[fe80::1]:3000"),
+        for (ips, shared, want) in [
+            (&["0.0.0.0"][..], false, "http://localhost:3000"),
+            (&["::"], false, "http://localhost:3000"),
+            (&["192.168.0.2", "127.0.0.1"], false, "http://localhost:3000"),
+            (&["127.0.0.3"], false, "http://127.0.0.3:3000"),
+            (&["fe80::1"], false, "http://[fe80::1]:3000"),
+            // 같은 번호를 다른 프로그램도 쓴다
+            (&["127.0.0.1"], true, "http://127.0.0.1:3000"),
+            (&["::1"], true, "http://[::1]:3000"),
+            (&["0.0.0.0", "::"], true, "http://127.0.0.1:3000"),
+            (&["::"], true, "http://[::1]:3000"),
         ] {
-            assert_eq!(link(3000, &ips.iter().map(|ip| at(ip)).collect::<Vec<_>>()), want);
+            assert_eq!(link(3000, &ips.iter().map(|ip| at(ip)).collect::<Vec<_>>(), shared), want);
         }
     }
 

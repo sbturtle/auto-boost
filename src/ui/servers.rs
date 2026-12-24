@@ -165,6 +165,7 @@ impl App {
         let port = server.ports[0];
         match how {
             Stopped::Done => s.said = Some((format!("{port}번 서버를 껐어요"), false)),
+            Stopped::Gone => s.said = Some((format!("{port}번은 이미 꺼져 있었어요"), false)),
             Stopped::Back => s.back = Some(port),
             Stopped::Denied => s.said = Some((format!("Windows가 막아서 {port}번을 끄지 못했어요"), true)),
         }
