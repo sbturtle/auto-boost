@@ -1,10 +1,12 @@
 //! 새 버전을 찾아 받아 두고, 실행 파일을 바꿔 다시 켠다.
 //!
 //! GitHub 릴리스의 `update.txt` 에 적힌 버전이 지금보다 높으면 실행 파일을 지금 파일 옆에 받아 둔다(`find`).
+//! 만든 사람의 서명이 없는 안내는 믿지 않는다(`signature.rs`).
 //! 바꿀 때가 되면 새 파일로 켜 보고, 제대로 뜨지 않으면 원래대로 되돌린다(`switch`).
 //! 사용자나 PC 에 대한 정보는 보내지 않는다. 요청에 담기는 것은 프로그램 이름과 버전뿐이다.
 
 use crate::hooks;
+use crate::signature::{bytes, genuine, sha256};
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
@@ -14,7 +16,6 @@ use std::{fmt, fs, io, ptr, thread};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
 use windows::Win32::System::Threading::WaitForInputIdle;
 
 const RELEASES: &str = "/sbturtle/auto-boost/releases";
@@ -68,7 +69,7 @@ pub fn find(skip: Option<Version>) -> Option<Found> {
         fs::write(&new, "").ok()?;
         // 받다가 끊겼거나 내용이 바뀐 파일은 쓰지 않는다
         let exe = get(&format!("/download/v{version}/AutoBoost.exe"), 32 << 20).filter(|b| sha256(b) == Some(sum));
-        if exe.and_then(|b| fs::write(&new, b).ok()).is_none() {
+        if !exe.is_some_and(|b| patiently(|| fs::write(&new, &b))) {
             forget();
             return None;
         }
@@ -139,7 +140,7 @@ fn starts(c: &mut Command) -> bool {
     false
 }
 
-/// 백신이 새 파일을 살펴보는 동안에는 이름을 못 바꿀 수 있어서, 잠깐씩 쉬며 다시 해 본다
+/// 백신이 새 파일을 살펴보는 동안에는 쓰거나 이름을 바꾸지 못할 수 있어서, 잠깐씩 쉬며 다시 해 본다
 pub fn patiently(mut f: impl FnMut() -> io::Result<()>) -> bool {
     (0..20).any(|n| {
         thread::sleep(Duration::from_millis(if n == 0 { 0 } else { 100 }));
@@ -147,18 +148,11 @@ pub fn patiently(mut f: impl FnMut() -> io::Result<()>) -> bool {
     })
 }
 
-/// `update.txt` 의 버전과 실행 파일 SHA-256
+/// `update.txt` 의 버전과 실행 파일 SHA-256. 서명이 맞지 않으면 None.
 fn notice(text: &str) -> Option<(Version, [u8; 32])> {
-    let value = |name: &str| text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == name);
-    let sum = value("sha256")?.1.trim();
-    let bytes: Vec<u8> =
-        (0..sum.len()).step_by(2).map(|i| u8::from_str_radix(sum.get(i..i + 2)?, 16).ok()).collect::<Option<_>>()?;
-    Some((Version::parse(value("version")?.1.trim())?, bytes.try_into().ok()?))
-}
-
-fn sha256(data: &[u8]) -> Option<[u8; 32]> {
-    let mut out = [0; 32];
-    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) }.is_ok().then_some(out)
+    let value = |name| Some(text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == name)?.1.trim());
+    let (version, sum) = (Version::parse(value("version")?)?, bytes(value("sha256")?)?);
+    genuine(&version.to_string(), &sum, &bytes(value("signature")?)?).then_some((version, sum))
 }
 
 // ---------------------------------------------------------------- 내려받기
@@ -229,25 +223,29 @@ mod tests {
     }
 
     #[test]
-    fn 안내_파일이_온전할_때만_읽는다() {
+    fn 서명이_맞는_안내만_읽는다() {
         let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let good = format!("version=1.2.3\r\nsha256={sum}\r\n");
-        assert_eq!(notice(&good), Some((Version([1, 2, 3]), sha256(b"abc").unwrap())));
-        assert_eq!(
-            notice(&good.to_uppercase().replace("VERSION", "version").replace("SHA256", "sha256")),
-            notice(&good)
-        );
+        let [sign, spare] = crate::signature::tests::SIGNED;
+        let good = format!("version=0.0.0\r\nsha256={sum}\r\nsignature={sign}\r\n");
+        let read = Some((Version([0; 3]), sha256(b"abc").unwrap()));
+        assert_eq!(notice(&good), read);
+        assert_eq!(notice(&good.replace(sign, spare)), read);
+        assert_eq!(notice(&good.replace(sum, &sum.to_uppercase())), read);
         for bad in [
             "".to_string(),
             "<html>Not Found</html>".into(),
-            "version=1.2.3".into(),
-            format!("sha256={sum}"),
-            "version=1.2.3\nsha256=".into(),
-            format!("version=1.2.3\nsha256={}", &sum[2..]),
-            format!("version=1.2.3\nsha256={}", &sum[1..]),
-            format!("version=1.2.3\nsha256={sum}00"),
-            format!("version=1.2.3\nsha256=가{}", &sum[3..]),
-            format!("version=latest\nsha256={sum}"),
+            format!("version=0.0.0\nsha256={sum}"),
+            format!("version=0.0.0\nsha256={sum}\nsignature="),
+            good.replace("version=0.0.0", ""),
+            good.replace("0.0.0", "9.9.9"),
+            good.replace("0.0.0", "latest"),
+            good.replace(sum, ""),
+            good.replace(sum, &sum[2..]),
+            good.replace(sum, &format!("{sum}00")),
+            good.replace(sum, &format!("가{}", &sum[3..])),
+            good.replace(sum, &sum.replace("ba", "bb")),
+            good.replace(sign, &sign[2..]),
+            good.replace(sign, &sign.replace("27", "28")),
         ] {
             assert_eq!(notice(&bad), None, "{bad}");
         }
