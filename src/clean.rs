@@ -2,21 +2,25 @@
 //!
 //! 지우기 전에 셋을 확인한다.
 //! 1. 정해진 곳에만 손댄다: 사용자의 임시 폴더, 오류 기록, 브라우저 캐시, 휴지통. 다른 곳을 가리키는 바로 가기 폴더는 따라가지 않는다.
+//!    지우는 동안에는 가는 길의 폴더를 쥐고 있어서 남이 바꿔치기할 수 없다.
 //! 2. 임시 파일은 안에 든 것까지 모두 7일 넘게 쓰지 않은 묶음만 지운다. 폴더에서 오래된 파일만 골라내지 않는다.
 //! 3. 하나라도 쓰는 중이면 그 묶음을 통째로 남긴다.
 
 use crate::{hooks, sys, win};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
-use windows::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 /// 임시 파일을 이만큼 쓰지 않았으면 지워도 된다고 본다
 const OLD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// 지우기로 한 폴더의 이름. 지우다 말고 꺼졌으면 다음에 마저 지운다.
-const TRASH: &str = "AutoBoost.trash.";
+/// 지우기로 한 폴더를 옮겨 두는 우리 폴더. 여기 있는 것은 모두 우리가 옮긴 것이라, 지우다 말고 꺼졌으면 다음에 마저 지운다.
+const YARD: &str = r"AutoBoost\trash";
 /// 지워도 되는지 마지막으로 보는 동안의 이름. 보다 말고 꺼졌으면 다음에 여느 묶음처럼 다시 살펴본다.
 const ASIDE: &str = "AutoBoost.aside.";
 /// 바깥 폴더 하나에 작업 폴더를 계속 만드는 도구와, 작업 폴더가 있는 깊이. 바깥은 늘 쓰는 중이라 안쪽을 따로 본다.
@@ -69,7 +73,6 @@ pub struct Swept {
 /// 하나로 보고 통째로 지우거나 남기는 파일이나 폴더
 struct Unit {
     path: PathBuf,
-    folder: bool,
     size: u64,
     /// 안에 든 것 가운데 가장 나중에 쓴 때
     used: SystemTime,
@@ -104,9 +107,8 @@ fn entries(folder: &Path) -> impl Iterator<Item = fs::DirEntry> {
 /// 묶음들을 `hands` 개의 스레드로 나누어 잰다
 fn weigh_all(paths: &[PathBuf], hands: usize) -> Vec<Unit> {
     let next = AtomicUsize::new(0);
-    let work = || {
-        std::iter::from_fn(|| paths.get(next.fetch_add(1, Ordering::Relaxed))).filter_map(|p| weigh(p, true)).collect()
-    };
+    let work =
+        || std::iter::from_fn(|| paths.get(next.fetch_add(1, Ordering::Relaxed))).filter_map(|p| weigh(p)).collect();
     std::thread::scope(|s| {
         let others: Vec<_> = (1..hands).map(|_| s.spawn(work)).collect();
         let mine: Vec<Unit> = work();
@@ -117,32 +119,25 @@ fn weigh_all(paths: &[PathBuf], hands: usize) -> Vec<Unit> {
     })
 }
 
-/// 묶음 하나의 용량과 마지막으로 쓴 때. `reads` 이면 읽기만 한 것도 쓴 것으로 친다.
-/// 다른 곳을 가리키는 바로 가기 폴더는 묶음으로 치지 않는다.
-fn weigh(path: &Path, reads: bool) -> Option<Unit> {
-    let top = fs::symlink_metadata(path).ok()?;
-    if top.is_symlink() {
-        return None;
-    }
-    let mut unit = Unit { path: path.into(), folder: top.is_dir(), size: 0, used: SystemTime::UNIX_EPOCH };
-    let mut left = vec![];
-    let mut count = |path: &dyn Fn() -> PathBuf, m: &fs::Metadata, left: &mut Vec<PathBuf>| {
-        // 읽은 때는 파일만 본다. 폴더는 우리가 훑어보기만 해도 읽은 것이 된다.
-        let read = if reads && m.is_file() { m.accessed().ok() } else { None };
-        for t in [m.created().ok(), m.modified().ok(), read].into_iter().flatten() {
-            unit.used = unit.used.max(t);
-        }
-        if m.is_dir() {
-            left.push(path());
-        } else if m.is_file() {
-            unit.size += m.len();
-        }
-    };
-    count(&|| path.into(), &top, &mut left);
+/// 마지막으로 쓴 때. 읽은 때는 파일만 본다. 폴더는 우리가 훑어보기만 해도 읽은 것이 된다.
+fn used(m: &Metadata) -> SystemTime {
+    let read = if m.is_file() { m.accessed().ok() } else { None };
+    [m.created().ok(), m.modified().ok(), read].into_iter().flatten().max().unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// 묶음 하나의 용량과 마지막으로 쓴 때. 다른 곳을 가리키는 바로 가기 폴더는 묶음으로 치지 않는다.
+fn weigh(path: &Path) -> Option<Unit> {
+    let top = fs::symlink_metadata(path).ok().filter(|m| !m.is_symlink())?;
+    let size = |m: &Metadata| if m.is_file() { m.len() } else { 0 };
+    let mut unit = Unit { path: path.into(), size: size(&top), used: used(&top) };
+    let mut left = if top.is_dir() { vec![path.to_path_buf()] } else { vec![] };
     while let Some(folder) = left.pop() {
         for e in entries(&folder) {
-            if let Ok(m) = e.metadata() {
-                count(&|| e.path(), &m, &mut left);
+            let Ok(m) = e.metadata() else { continue };
+            unit.size += size(&m);
+            unit.used = unit.used.max(used(&m));
+            if m.is_dir() {
+                left.push(e.path());
             }
         }
     }
@@ -164,14 +159,9 @@ fn temp_units(home: &Path) -> Vec<PathBuf> {
     all
 }
 
-/// 이미 지우기로 해서 이름을 바꿔 둔 것인지
-fn trashed(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(TRASH))
-}
-
-/// 오래 쓰지 않았는지. 지우다 만 것은 언제든 지운다.
-fn stale(u: &Unit, now: SystemTime) -> bool {
-    trashed(&u.path) || now.duration_since(u.used).is_ok_and(|passed| passed > OLD)
+/// 오래 쓰지 않았는지
+fn stale(used: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(used).is_ok_and(|passed| passed > OLD)
 }
 
 fn report_units(home: &Path) -> Vec<PathBuf> {
@@ -182,10 +172,16 @@ fn report_units(home: &Path) -> Vec<PathBuf> {
 
 fn browser_units(home: &Path) -> Vec<PathBuf> {
     let profiles = BROWSERS.iter().flat_map(|b| entries(&home.join(b))).map(|e| e.path());
-    let ours = |p: &Path| entries(p).map(|e| e.path()).filter(|p| trashed(p)).collect::<Vec<_>>();
-    let chromium = profiles.flat_map(|p| CACHES.iter().map(|c| p.join(c)).chain(ours(&p)).collect::<Vec<_>>());
+    let chromium = profiles.flat_map(|p| CACHES.map(|c| p.join(c)));
     let firefox = entries(&home.join(r"Mozilla\Firefox\Profiles")).map(|e| e.path().join("cache2"));
     chromium.chain(firefox).filter(|p| p.is_dir() && straight(home, p)).collect()
+}
+
+/// 지우다 만 것들
+fn leftovers(home: &Path) -> Vec<PathBuf> {
+    let yard = home.join(YARD);
+    let folders = entries(&yard).filter(|e| straight(home, &yard) && e.file_type().is_ok_and(|t| t.is_dir()));
+    folders.map(|e| e.path()).collect()
 }
 
 /// 얼마나 비울 수 있는지 잰다. `quiet` 이면 다른 일을 방해하지 않게 천천히 잰다.
@@ -197,13 +193,15 @@ pub fn survey(quiet: bool) -> Survey {
     let mut s = Survey::default();
     let Some(home) = home() else { return s };
     let (now, temp) = (SystemTime::now(), trash_can(&home));
-    let sum = |all: &[Unit], old: bool| all.iter().filter(|u| !old || stale(u, now)).map(|u| u.size).sum();
+    let sum = |all: &[Unit], old: bool| all.iter().filter(|u| !old || stale(u.used, now)).map(|u| u.size).sum();
     let units = weigh_all(&temp_units(&home), hands);
     let shown = fs::canonicalize(std::env::temp_dir()).unwrap_or_default();
     let same = straight(&home, &temp) && fs::canonicalize(&temp).is_ok_and(|t| t == shown);
-    s.temp = if same { sum(&units, false) } else { weigh(&shown, false).map_or(0, |u| u.size) };
+    s.temp = if same { sum(&units, false) } else { weigh(&shown).map_or(0, |u| u.size) };
+    let left: u64 = sum(&weigh_all(&leftovers(&home), hands), false);
+    s.temp += left;
     s.sizes = [
-        sum(&units, true),
+        sum(&units, true) + left,
         sum(&weigh_all(&report_units(&home), hands), true),
         sum(&weigh_all(&browser_units(&home), hands), false),
         hooks::bin().unwrap_or_else(win::bin_size),
@@ -218,10 +216,13 @@ pub fn sweep(kinds: &[Kind], quiet: bool) -> Swept {
     }
     let Some(home) = home() else { return Swept::default() };
     let (now, hands) = (SystemTime::now(), if quiet { 1 } else { 4 });
-    kinds.iter().fold(Swept::default(), |done, kind| {
+    let first = Swept { freed: finish(&home), busy: 0 };
+    let done = kinds.iter().fold(first, |done, kind| {
         let more = clear(&home, *kind, now, hands);
         Swept { freed: done.freed + more.freed, busy: done.busy + more.busy }
-    })
+    });
+    fold_up(&home);
+    done
 }
 
 fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize) -> Swept {
@@ -237,9 +238,10 @@ fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize) -> Swept {
             return done;
         }
     };
-    let fit = |u: &Unit| kind == Kind::Browser || stale(u, now);
-    for u in weigh_all(&units, hands).iter().filter(|u| fit(u)) {
-        match remove(&u.path, &fit) {
+    let cache = kind == Kind::Browser;
+    let fit = |used| cache || stale(used, now);
+    for u in weigh_all(&units, hands).iter().filter(|u| fit(u.used)) {
+        match remove(home, &u.path, cache, &fit) {
             Some(freed) => done.freed += freed,
             None => done.busy += 1,
         }
@@ -247,50 +249,125 @@ fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize) -> Swept {
     done
 }
 
-/// 묶음 하나를 지우고 비운 용량을 돌려준다. 쓰는 중이거나 이제 `fit` 에 맞지 않으면 그대로 두고 None.
-fn remove(path: &Path, fit: &dyn Fn(&Unit) -> bool) -> Option<u64> {
-    // 다른 묶음을 재는 동안 누가 썼을 수 있어서 지우기 바로 전에 다시 잰다.
-    // 그 뒤로는 우리가 열어 본 것도 읽은 것이 될 수 있으니, 만들거나 고친 때만 본다.
-    let u = weigh(path, true).filter(fit)?;
-    let still = |path: &Path| weigh(path, false).is_some_and(|u| fit(&u));
-    if !u.folder {
-        let _held = hold(path)?;
-        return (still(path) && fs::remove_file(path).is_ok()).then_some(u.size);
+/// 지난번에 지우다 만 것을 마저 지우고 비운 용량을 돌려준다
+fn finish(home: &Path) -> u64 {
+    let freed = leftovers(home).iter().filter_map(|p| Some(erase(p, road(home, p)?))).sum();
+    fold_up(home);
+    freed
+}
+
+/// 다 지웠으면 우리 폴더도 치운다. 남은 것이 있으면 지워지지 않는다.
+fn fold_up(home: &Path) {
+    let yard = home.join(YARD);
+    if straight(home, &yard) {
+        let _ = fs::remove_dir(yard);
     }
-    if in_use(path) {
+}
+
+/// 앱을 삭제할 때, 지우다 만 것이 있으면 마저 지운다
+pub fn forget() {
+    if let Some(home) = home() {
+        finish(&home);
+    }
+}
+
+/// 묶음 하나를 지우고 비운 용량을 돌려준다. 쓰는 중이거나, 마지막으로 쓴 때가 이제 `fit` 에 맞지 않으면 그대로 두고 None.
+/// 다른 묶음을 재는 동안 누가 썼을 수 있어서 모두 처음부터 다시 본다.
+/// `cache` 이면 언제든 다시 받아 올 수 있는 것이라, 쓰는 중이 아니기만 하면 지운다.
+fn remove(home: &Path, path: &Path, cache: bool, fit: &dyn Fn(SystemTime) -> bool) -> Option<u64> {
+    let _road = road(home, path)?;
+    let m = fs::symlink_metadata(path).ok()?;
+    if m.is_file() {
+        let held = hold(path)?;
+        let same = held.metadata().is_ok_and(|n| n.modified().ok() == m.modified().ok() && n.len() == m.len());
+        return (fit(used(&m)) && same && fs::remove_file(path).is_ok()).then_some(m.len());
+    }
+    let first = Look::at(path)?;
+    if !m.is_dir() || !fit(first.used) {
         return None;
     }
-    let mut now = path.to_path_buf();
-    if !trashed(path) {
-        // 안의 파일을 누가 열어 두었으면 폴더 이름을 바꿀 수 없고, 바꾸고 나면 남이 찾아 들어올 수 없다.
-        // 그러니 바꾼 뒤에 한 번 더 보면, 바꾸기 바로 전에 새로 쓴 것까지 알 수 있다.
-        let aside = free(path, ASIDE)?;
-        fs::rename(path, &aside).ok()?;
-        if !still(&aside) || in_use(&aside) {
-            let _ = fs::rename(&aside, path);
-            return None;
-        }
-        now = free(path, TRASH).filter(|trash| fs::rename(&aside, trash).is_ok()).unwrap_or(aside);
+    let yard = home.join(YARD);
+    fs::create_dir_all(&yard).ok()?;
+    let fence = road(home, &yard.join("0"))?;
+    // 안의 파일을 누가 열어 두었으면 폴더를 옮길 수 없고, 옮기고 나면 남이 찾아 들어올 수 없다.
+    // 그러니 옮긴 뒤에 한 번 더 보면, 옮기기 바로 전에 쓴 것까지 알 수 있다.
+    // 보다 말고 꺼지면 캐시는 우리 폴더에 남아 다음에 지워지고, 나머지는 원래 있던 곳 옆에 남아 여느 묶음처럼 다시 살펴본다.
+    let aside = if cache { free(&yard, "") } else { free(path.parent()?, ASIDE) };
+    fs::rename(path, &aside).ok()?;
+    if !Look::at(&aside).is_some_and(|l| cache || l.before.finish() == first.after.finish()) {
+        let _ = fs::rename(&aside, path);
+        return None;
     }
-    match fs::remove_dir_all(&now) {
-        Ok(()) => Some(u.size),
-        Err(_) => Some(u.size.saturating_sub(weigh(&now, false).map_or(0, |left| left.size))),
+    let trash = if cache { None } else { Some(free(&yard, "")).filter(|t| fs::rename(&aside, t).is_ok()) };
+    Some(erase(&trash.unwrap_or(aside), fence))
+}
+
+/// 가는 길을 쥔 채로 폴더를 지우고 비운 용량을 돌려준다
+fn erase(path: &Path, _road: Vec<File>) -> u64 {
+    let size = || weigh(path).map_or(0, |u| u.size);
+    let all = size();
+    match fs::remove_dir_all(path) {
+        Ok(()) => all,
+        Err(_) => all.saturating_sub(size()),
     }
 }
 
-/// `path` 옆에서 `mark` 로 시작하는, 아직 없는 이름
-fn free(path: &Path, mark: &str) -> Option<PathBuf> {
+/// `folder` 안에서 `mark` 로 시작하는, 아직 없는 이름
+fn free(folder: &Path, mark: &str) -> PathBuf {
     let id = std::process::id();
-    (0..).map(|i| path.with_file_name(format!("{mark}{id}.{i}"))).find(|p| fs::symlink_metadata(p).is_err())
+    let mut all = (0u32..).map(|i| folder.join(format!("{mark}{id}.{i}")));
+    all.find(|p| fs::symlink_metadata(p).is_err()).unwrap_or_default()
 }
 
-/// 안의 파일 가운데 하나라도 쓰는 중인지
-fn in_use(path: &Path) -> bool {
-    let Ok(m) = fs::symlink_metadata(path) else { return true };
-    if m.is_dir() {
-        return entries(path).any(|e| in_use(&e.path()));
+/// `home` 에서 `path` 까지 가는 길의 폴더를 바깥쪽부터 쥔다. 바로 가기 폴더가 있으면 None.
+/// 쥐고 있는 동안에는 남이 그 폴더를 옮기거나 지우고 바로 가기로 바꿔 놓을 수 없다.
+fn road(home: &Path, path: &Path) -> Option<Vec<File>> {
+    let mut folders: Vec<&Path> = path.ancestors().skip(1).take_while(|p| *p != home).collect();
+    folders.reverse();
+    let mut how = OpenOptions::new();
+    how.read(true).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
+    how.custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0);
+    let real = |f: &File| f.metadata().is_ok_and(|m| m.is_dir());
+    folders.into_iter().map(|p| how.open(p).ok().filter(real)).collect()
+}
+
+/// 폴더에 든 것을 하나하나 살펴본 것
+struct Look {
+    /// 가장 나중에 쓴 때
+    used: SystemTime,
+    /// 이름, 용량, 쓴 때를 모두 한 수로 줄인 것. 쥐어 보기 전과 후를 따로 적는다.
+    /// 우리가 쥐어 볼 때 백신이 읽을 수 있어서, 앞서 본 것의 `after` 와 다음에 본 것의 `before` 를 견주어야 그 사이에 남이 쓴 것만 안다.
+    before: DefaultHasher,
+    after: DefaultHasher,
+}
+
+impl Look {
+    /// 하나라도 쓰는 중이거나 볼 수 없으면 None
+    fn at(path: &Path) -> Option<Look> {
+        let new = DefaultHasher::new;
+        let mut look = Look { used: SystemTime::UNIX_EPOCH, before: new(), after: new() };
+        look.add(path)?;
+        Some(look)
     }
-    m.is_file() && hold(path).is_none()
+
+    fn add(&mut self, path: &Path) -> Option<()> {
+        let before = fs::symlink_metadata(path).ok()?;
+        let after = if before.is_file() { hold(path)?.metadata().ok()? } else { before.clone() };
+        for (m, sum) in [(&before, &mut self.before), (&after, &mut self.after)] {
+            (m.len(), m.created().ok(), m.modified().ok(), used(m)).hash(sum);
+        }
+        // 쥐는 사이에 고친 것도 쓴 것으로 친다
+        self.used = self.used.max(used(&before)).max(after.modified().ok()?);
+        if before.is_dir() {
+            for e in fs::read_dir(path).ok()? {
+                let e = e.ok()?;
+                e.file_name().hash(&mut self.before);
+                e.file_name().hash(&mut self.after);
+                self.add(&e.path())?;
+            }
+        }
+        Some(())
+    }
 }
 
 /// 아무도 쓰지 않는 파일이면 연다. 쥐고 있는 동안에는 지우는 것 말고는 남이 열 수 없다.
@@ -478,38 +555,127 @@ mod tests {
         assert_eq!(r.sweep(8), (5, 0));
     }
 
-    #[test]
-    fn 재고_나서_새로_쓴_것이_있으면_남긴다() {
-        let r = Room::new("late");
-        let now = SystemTime::now() + Duration::from_secs(8 * 86_400);
-        for name in ["folder/old", "file"] {
-            let old = r.put(name, 4);
-            let top = r.0.join("Temp").join(name.split('/').next().unwrap());
-            let seen = std::cell::Cell::new(0);
-            // 처음 볼 때는 오래된 것이었는데, 그 바로 뒤에 누가 쓴다
-            let fit = |u: &Unit| {
-                let good = stale(u, now);
-                if seen.replace(seen.get() + 1) == 0 {
-                    touch(&if u.folder { r.put("folder/deep/new", 1) } else { old.clone() }, 8);
-                }
-                good
-            };
-            assert_eq!(remove(&top, &fit), None, "{name}");
-            assert!(old.exists() && seen.get() == 2, "{name}");
-        }
-        assert!(r.0.join("Temp/folder/deep/new").exists());
-        assert_eq!(r.left(), ["file", "folder"]); // 이름도 처음대로 돌려놓는다
+    /// 만들고 쓰고 읽은 때를 모두 `days` 일 전으로
+    fn age(p: &Path, days: u64) {
+        use std::os::windows::fs::FileTimesExt;
+        let t = SystemTime::now() - Duration::from_secs(days * 86_400);
+        let times = fs::FileTimes::new().set_created(t).set_modified(t).set_accessed(t);
+        let mut how = OpenOptions::new();
+        how.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(p).unwrap().set_times(times).unwrap();
     }
 
     #[test]
-    fn 읽기_전용과_지우다_만_것도_지운다() {
+    fn 우리가_살펴본_것은_쓴_것으로_치지_않는다() {
+        let r = Room::new("look");
+        let file = r.put("folder/in/a", 4);
+        for p in [&file, file.parent().unwrap(), &r.0.join("Temp/folder"), &r.put("b", 3)] {
+            age(p, 8);
+        }
+        assert_eq!(r.sweep(0), (7, 0));
+        assert!(r.left().is_empty());
+    }
+
+    #[test]
+    fn 재고_나서_쓰거나_읽은_것이_있으면_남긴다() {
+        let r = Room::new("late");
+        let temp = r.0.join("Temp");
+        let read = |p: &Path| {
+            let now = fs::FileTimes::new().set_accessed(SystemTime::now());
+            OpenOptions::new().write(true).open(p).unwrap().set_times(now).unwrap();
+        };
+        let write = |_: &Path| {
+            r.put("folder/deep/new", 1);
+        };
+        for change in [&read as &dyn Fn(&Path), &write] {
+            let old = r.put("folder/old", 4);
+            age(&old, 8);
+            age(&temp.join("folder"), 8);
+            // 살펴볼 때는 오래된 것이었는데, 옮기기 바로 전에 누가 읽거나 쓴다
+            let fit = |used| {
+                let good = stale(used, SystemTime::now());
+                change(&old);
+                good
+            };
+            assert_eq!(remove(&r.0, &temp.join("folder"), false, &fit), None);
+            assert!(old.exists());
+            assert_eq!(r.left(), ["folder"]); // 이름도 처음대로 돌려놓는다
+        }
+        assert!(temp.join("folder/deep/new").exists());
+        // 재는 동안에 읽은 것
+        let one = r.put("one", 4);
+        age(&one, 8);
+        read(&one);
+        assert_eq!(remove(&r.0, &one, false, &|used| stale(used, SystemTime::now())), None);
+        assert!(one.exists());
+    }
+
+    #[test]
+    fn 지우는_동안에는_길을_바꿔치기할_수_없다() {
+        let r = Room::new("swap");
+        let (old, proj) = (r.put("claude/proj/work/a", 4), r.0.join(r"Temp\claude\proj"));
+        let away = r.0.join(r"Temp\claude\away");
+        let tried = std::cell::Cell::new(false);
+        let fit = |_| {
+            tried.set(true);
+            assert!(fs::rename(&proj, &away).is_err());
+            true
+        };
+        assert_eq!(remove(&r.0, &proj.join("work"), false, &fit), Some(4));
+        assert!(tried.get() && !old.exists());
+        // 재고 나서 이미 바꿔치기했으면 들어가지 않는다
+        let real = r.0.join("real");
+        fs::create_dir_all(real.join("work")).unwrap();
+        fs::write(real.join("work/keep"), "x").unwrap();
+        fs::rename(&proj, &away).unwrap();
+        point(&proj, &real);
+        for p in ["work", r"work\keep"] {
+            assert_eq!(remove(&r.0, &proj.join(p), false, &|_| true), None, "{p}");
+        }
+        assert!(real.join("work/keep").exists());
+    }
+
+    #[test]
+    fn 우리가_옮긴_것만_마저_지운다() {
+        let r = Room::new("yard");
+        let put = |name: &str| {
+            let p = r.0.join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "12").unwrap();
+            p
+        };
+        let chrome = r"Google\Chrome\User Data\Default";
+        let named = ["trash.backup", "trash.1.0", "aside.1.0"].map(|n| put(&format!(r"{chrome}\AutoBoost.{n}\x")));
+        let (cache, fox) = (put(&format!(r"{chrome}\Cache\x")), put(r"Mozilla\Firefox\Profiles\a\cache2\x"));
+        // 옮긴 뒤에 꺼졌다
+        let (left, other) = (put(r"AutoBoost\trash\1.0\deep\x"), put(r"AutoBoost\trash\note.txt"));
+        assert_eq!(finish(&r.0), 2);
+        assert!(!left.exists() && other.exists());
+        assert_eq!(clear(&r.0, Kind::Browser, SystemTime::now(), 2), Swept { freed: 4, busy: 0 });
+        assert!(!cache.exists() && !fox.exists() && named.iter().all(|p| p.exists()));
+        fs::remove_file(other).unwrap();
+        assert_eq!(finish(&r.0), 0);
+        assert!(!r.0.join(YARD).exists());
+        // 우리 폴더가 바깥을 가리키면 아무것도 지우지 않는다
+        let (keep, more) = (put(r"real\1.0\keep"), put(r"real\trash\1.0\keep"));
+        fs::remove_dir(r.0.join("AutoBoost")).unwrap();
+        point(&r.0.join("AutoBoost"), &r.0.join("real"));
+        assert!(leftovers(&r.0).is_empty() && finish(&r.0) == 0 && more.exists());
+        fs::remove_dir(r.0.join("AutoBoost")).unwrap();
+        point(&r.0.join(YARD), &r.0.join("real"));
+        assert_eq!(finish(&r.0), 0);
+        put(&format!(r"{chrome}\Cache\x"));
+        assert_eq!(clear(&r.0, Kind::Browser, SystemTime::now(), 1), Swept { freed: 0, busy: 1 });
+        assert!(keep.exists() && cache.exists());
+        fs::remove_dir(r.0.join(YARD)).unwrap();
+    }
+
+    #[test]
+    fn 읽기_전용도_지운다() {
         let r = Room::new("rest");
         let p = r.put("git/objects/ab", 8);
         let mut only = fs::metadata(&p).unwrap().permissions();
         only.set_readonly(true);
         fs::set_permissions(&p, only).unwrap();
-        r.put(&format!("{TRASH}1.0/x"), 2);
-        assert_eq!(r.sweep(0), (2, 0)); // 지우다 만 것은 오래되지 않아도 지운다
         assert_eq!(r.sweep(8), (8, 0));
         assert!(r.left().is_empty());
     }

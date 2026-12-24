@@ -1,16 +1,18 @@
 //! 메모리·CPU·시각·레지스트리 같은 Windows 쪽 작은 도우미.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetSystemTimes, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
 };
-use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+use windows::Win32::System::WindowsProgramming::{
+    QueryUnbiasedInterruptTime, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 #[derive(Clone, Copy, Default)]
@@ -101,6 +103,14 @@ pub fn free_space() -> Option<(char, u64)> {
     let mut free = 0;
     unsafe { GetDiskFreeSpaceExW(&HSTRING::from(format!(r"{drive}:\")), Some(&mut free), None, None) }.ok()?;
     Some((drive, crate::hooks::free_space().unwrap_or(free)))
+}
+
+/// 이 PC 에 달린 드라이브의 경로인지. 네트워크에 있는 파일은 있는지 물어보는 것만으로 다른 PC 에 접속한다.
+pub fn near(path: &Path) -> bool {
+    let Some(Component::Prefix(drive)) = path.components().next() else { return false };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = drive.kind() else { return false };
+    let kind = unsafe { GetDriveTypeW(&HSTRING::from(format!(r"{}:\", char::from(letter)))) };
+    [DRIVE_FIXED, DRIVE_REMOVABLE, DRIVE_RAMDISK].contains(&kind)
 }
 
 /// PC 가 깨어 있던 시간(ms). 절전 시간은 들어가지 않는다.
@@ -275,6 +285,14 @@ pub fn tray_files() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 이_컴퓨터의_드라이브만_가깝다고_본다() {
+        assert!(near(Path::new(r"C:\work\a.js")) && near(Path::new(r"\\?\C:\work\a.js")));
+        for far in [r"\\pc\share\a.js", r"\\?\UNC\pc\share\a.js", r"\\.\pipe\a", r"work\a.js", r"\work\a.js", ""] {
+            assert!(!near(Path::new(far)), "{far}");
+        }
+    }
 
     #[test]
     fn 페이징_파일과_남은_용량을_읽는다() {

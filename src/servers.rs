@@ -6,6 +6,7 @@
 use crate::apps::{helper, owner, parent, root, Names, Owner};
 use crate::hooks;
 use crate::process::{command, everyone, folder, marked, path_of, ports, seconds_since, Place, Port, Process, Running};
+use crate::sys::near;
 use crate::win;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
@@ -208,8 +209,26 @@ fn project(path: &str) -> Option<String> {
     })
 }
 
+/// 값을 다음 낱말로 따로 받는 실행기 옵션
+const VALUED: [&str; 6] = ["-r", "--require", "--import", "-cp", "-classpath", "--class-path"];
+
+/// 실행기에 맨 먼저 적은 것이 정말 있는 파일이면 그것이 서버의 파일이다.
+/// 그 뒤는 서버에 넘긴 값이라 비밀번호일 수 있으므로, 파일 이름처럼 보여도 쓰지 않는다.
+fn script<'a>(words: &'a [String], exists: &dyn Fn(&str) -> bool) -> Option<&'a str> {
+    let mut args = words.iter().skip(1).map(String::as_str);
+    while let Some(w) = args.next() {
+        if VALUED.contains(&w) {
+            args.next();
+        } else if w.starts_with("-m") || w.starts_with("--eval") || ["-c", "-e"].contains(&w) {
+            return None; // 파일 없이 켠 것
+        } else if !w.starts_with('-') {
+            return exists(w).then_some(w);
+        }
+    }
+    None
+}
+
 /// 무슨 프로젝트의 서버인지. 일하는 폴더를 먼저 보고, 알 수 없으면 켤 때 쓴 명령에서 찾는다.
-/// 명령에는 비밀번호가 들어 있을 수 있으므로, 정말 있는 파일(`exists`)의 경로만 이름으로 쓴다.
 fn title(
     folder: Option<&str>,
     command: &str,
@@ -222,26 +241,22 @@ fn title(
         return project(f);
     }
     let words = words(&command.replace('/', "\\"));
-    let there = |w: &&String| {
+    let there = |w: &str| {
         let path = Path::new(folder.unwrap_or_default()).join(w);
-        // 네트워크 경로는 물어보는 것만으로 다른 PC 에 접속한다
-        let far = path.to_string_lossy().starts_with(r"\\");
-        !w.starts_with('-') && path.is_absolute() && !far && exists(&path)
+        path.is_absolute() && exists(&path)
     };
-    let args: Vec<&String> = words.iter().skip(1).filter(there).collect();
-    let modules = args.iter().find_map(|w| w.split_once(r"\node_modules\").map(|w| w.0).filter(|f| own(f)));
+    let file = script(&words, &there)?;
+    if let Some((up, _)) = file.split_once(r"\node_modules\").filter(|w| own(w.0)) {
+        return project(up);
+    }
     // 도구를 따로 설치해서 켠 것은 도구 이름이 프로젝트 이름이다
-    let tool = || {
-        let inside = args.iter().find_map(|w| w.rsplit_once(r"\node_modules\"))?.1;
+    if let Some((_, inside)) = file.rsplit_once(r"\node_modules\") {
         let deep = if inside.starts_with('@') { 2 } else { 1 };
-        inside.split('\\').take(deep).last().map(String::from)
-    };
-    let file = || {
-        let ends = [".jar", ".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".php", ".dll"];
-        let w = args.iter().find(|w| ends.iter().any(|e| w.to_lowercase().ends_with(e)))?;
-        Some(w.rsplit('\\').next().unwrap_or(w).to_string())
-    };
-    modules.and_then(project).or_else(tool).or_else(file)
+        return inside.split('\\').take(deep).last().map(String::from);
+    }
+    let ends = [".jar", ".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".php", ".dll"];
+    let name = file.rsplit('\\').next().unwrap_or(file);
+    ends.iter().any(|e| name.to_lowercase().ends_with(e)).then(|| name.to_string())
 }
 
 // ---------------------------------------------------------------- 누가 켰는지
@@ -379,7 +394,7 @@ fn about(p: &Process, by: &HashMap<u32, &Process>, windowed: &HashSet<u32>, name
         return None;
     }
     let home = std::env::var("USERPROFILE").ok();
-    let title = title(folder(p.pid).as_deref(), &command, &theirs(), home.as_deref(), &|p| p.is_file());
+    let title = title(folder(p.pid).as_deref(), &command, &theirs(), home.as_deref(), &|p| near(p) && p.is_file());
     if title.is_none() && part(p, by, windowed) {
         return None;
     }
@@ -496,7 +511,8 @@ mod tests {
     fn 프로젝트_이름을_찾는다() {
         let theirs = [r"c:\windows".to_string(), r"c:\program files".into(), r"c:\users\me\appdata".into()];
         let of = |folder: Option<&str>, command: &str| {
-            title(folder, command, &theirs, Some(r"C:\Users\me"), &|p| !p.ends_with("secret.js"))
+            let there = |p: &Path| p.extension().is_some_and(|e| ["js", "py", "jar"].contains(&&*e.to_string_lossy()));
+            title(folder, command, &theirs, Some(r"C:\Users\me"), &|p| there(p) && !p.ends_with("secret.js"))
         };
         assert_eq!(of(Some(r"C:\work\my-shop"), "").as_deref(), Some("my-shop"));
         assert_eq!(of(Some(r"C:\work\my-shop\backend"), "").as_deref(), Some("my-shop/backend"));
@@ -518,13 +534,25 @@ mod tests {
         assert_eq!(of(None, &tool.replace(r"@team\", "")).as_deref(), Some("proxy"));
         // 알 수 없을 때 명령을 대신 보이지 않는다
         let home = Some(r"C:\Users\me");
-        for hidden in
-            ["--token=secret", "--token=x.js", "--token secret.js", r"--key=C:\node_modules\x", r"\\pc\a\x.js"]
-        {
+        let module = "-m http.server --password index.js";
+        for hidden in [
+            "--token=secret",
+            "--token=x.js",
+            "--token secret.js",
+            r"--key=C:\node_modules\x",
+            module,
+            &module.replace("-m ", "-m"),
+            r"-m http.server --password C:\node_modules\x\y.js",
+            "-cp lib com.shop.Main --password index.js",
+            "-e 1 index.js",
+            "start index.js",
+        ] {
             assert_eq!(of(home, &format!("node {hidden}")), None, "{hidden}");
             assert_eq!(of(None, &format!("node {hidden}")), None, "{hidden}");
         }
-        assert_eq!(of(home, "node --token secret.js serve.js").as_deref(), Some("serve.js"));
+        for shown in ["serve.js --password index.js", "--watch serve.js", "-r dotenv/config serve.js"] {
+            assert_eq!(of(home, &format!("node {shown}")).as_deref(), Some("serve.js"), "{shown}");
+        }
         assert_eq!(of(None, "node serve.js"), None); // 어느 폴더의 파일인지 모른다
                                                      // 이름이 비슷할 뿐인 폴더는 Windows 폴더가 아니다
         assert_eq!(of(Some(r"C:\Windows-tools"), "").as_deref(), Some("Windows-tools"));
