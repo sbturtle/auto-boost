@@ -13,6 +13,8 @@ const R: f32 = W - 24.0;
 const FLOW: Rect = rect(16.0, 140.0, W - 32.0, 126.0);
 const FLOOR: f32 = 238.0;
 const CEILING: f32 = 164.0;
+/// 가장 많이 찬 때를 그래프 안에 적을 자리가 없으면 적는 곳. 제목 바로 옆이다.
+const SPOT: Rect = rect(112.0, 149.0, 124.0, 16.0);
 const TABS: Rect = rect(L, 278.0, R - L, 34.0);
 const SAYS: Rect = rect(L + 64.0, 324.0, R - L - 64.0, 48.0);
 const LIST: f32 = 382.0;
@@ -216,25 +218,28 @@ impl App {
             small(&words, rect(x, 243.0, 60.0, 18.0), align, t.sub);
         }
         g.fill(rect(32.0, FLOOR, 328.0, 1.0), 0.0, t.track);
+        let bolts = || {
+            for at in &d.boosted {
+                bolt(g, (axis.x(*at as f32), 229.0), 11.0, t.dry);
+            }
+        };
+        let today = self.page.date.is_none() && self.s.record;
         if d.flow.is_empty() {
+            bolts();
             let words = match &d.peak {
-                _ if self.page.date.is_none() && self.s.record => "잠시 뒤부터 여기에 그려요".into(),
-                None if self.page.date.is_none() => "기록을 켜면 여기에 그려요".into(),
                 Some((percent, at)) => format!("{at}에 {percent:.0}%로 가장 많이 찼어요"),
-                None => "이날은 모은 것이 없어요".into(),
+                None if today => "잠시 뒤부터 여기에 그려요".into(),
+                None if self.page.date.is_none() => "기록을 켜면 여기에 그려요".into(),
+                None => "이날은 메모리를 재지 못했어요".into(),
             };
             return g.text(&words, rect(0.0, 190.0, W, 20.0), Font::Small, Align::Center, t.sub);
         }
 
         let line = self.s.rules.threshold as f32;
-        let (y, mut now) = (Axis::y(line), axis.points(d));
-        // 칸에는 5분 동안 가장 높았던 값이 남는다. 오늘의 끝은 지금 값에 맞춘다.
-        let today = self.page.date.is_none() && self.s.record;
-        if let Some(end) = now.last_mut().and_then(|run| run.last_mut()).filter(|_| today) {
-            end.1 = Axis::y(self.mem.percent as f32);
-        }
+        let now = today.then(|| (minutes(&sys::clock_hhmm()).unwrap_or(0), self.mem.percent as f32));
+        let (y, runs) = (Axis::y(line), axis.points(d, now));
         let Ok(above) = g.rounded(rect(FLOW.x, FLOW.y, FLOW.w, y - FLOW.y), 0.0) else { return };
-        for run in &now {
+        for run in &runs {
             let ends = [(run[run.len() - 1].0, FLOOR), (run[0].0, FLOOR)];
             if let Ok(p) = g.path(&[&run[..], &ends].concat(), true) {
                 let _ = g.pour(&p, &[(CEILING, alpha(t.blue, 0.3)), (FLOOR, alpha(t.blue, 0.06))]);
@@ -242,7 +247,7 @@ impl App {
         }
         g.dots((32.0, y), (360.0, y), 1.6, alpha(t.dry, 0.55));
         let trace = |width, c| {
-            for p in now.iter().filter_map(|run| g.path(run, false).ok()) {
+            for p in runs.iter().filter_map(|run| g.path(run, false).ok()) {
                 g.trace(&p, width, c);
             }
         };
@@ -251,35 +256,41 @@ impl App {
             trace(2.4, t.over.1);
             Ok(())
         });
-        for at in &d.boosted {
-            bolt(g, (axis.x(*at as f32), 229.0), 11.0, t.dry);
-        }
+        bolts();
         // 글자는 서로 겹치지 않고 선도 가리지 않는 자리에 적는다
         let mut taken = vec![rect(32.0, 148.0, 76.0, 18.0), rect(280.0, 148.0, 80.0, 18.0)];
         let mut write = |words: &str, font, align, c, places: &[Rect]| {
             let free = |r: &&Rect| {
                 let inside = r.x >= 32.0 && r.x + r.w <= 361.0 && r.y >= FLOW.y + 6.0 && r.y + r.h <= FLOOR;
                 let clear = |(x, y): &(f32, f32)| *x < r.x || *x > r.x + r.w || *y < r.y + 3.0 || *y > r.y + r.h - 3.0;
-                inside && !taken.iter().any(|b| hits(r, b)) && now.iter().flatten().all(clear)
+                inside && !taken.iter().any(|b| hits(r, b)) && runs.iter().flatten().all(clear)
             };
-            if let Some(r) = places.iter().find(free) {
+            let place = places.iter().find(free);
+            if let Some(r) = place {
                 g.text(words, *r, font, align, c);
                 taken.push(*r);
             }
+            place.is_some()
         };
-        let last = now.last().and_then(|run| run.last()).copied().filter(|_| today);
+        let last = runs.last().and_then(|run| run.last()).copied().filter(|_| today);
         if let Some((x, y)) = last {
             g.dot((x, y), 6.0, t.panel);
             g.dot((x, y), 4.5, t.blue);
             let words = format!("지금 {:.0}%", self.mem.percent);
             let w = g.width(&words, Font::Axis) + 1.0;
             let at = |x, y| rect(x, y, w, 16.0);
-            let places =
-                [at(x + 9.0, y - 8.0), at(x + 9.0, y + 2.0), at(x - w - 6.0, y + 6.0), at(x - w - 6.0, y - 22.0)];
+            let mut places =
+                vec![at(x + 9.0, y - 8.0), at(x + 9.0, y + 2.0), at(x - w - 6.0, y + 6.0), at(x - w - 6.0, y - 22.0)];
+            places.retain(|r| !hits(r, &SPOT));
             write(&words, Font::Axis, Align::Left, t.text, &places);
         }
         if let Some((percent, at)) = &d.peak {
-            let (x, y) = (axis.x(minutes(at).unwrap_or(0) as f32), Axis::y(*percent as f32));
+            let when = minutes(at).unwrap_or(0);
+            let (x, y) = (axis.x(when as f32), Axis::y(*percent as f32));
+            // 흐름을 남기지 않던 이전 버전이 적은 때에는 선이 없다
+            if !d.flow.contains_key(&(when / SLOT)) {
+                g.dot((x, y), 3.0, if *percent > self.s.rules.threshold as f64 { t.over.1 } else { t.blue });
+            }
             let words = format!("{at}에 {percent:.0}%");
             let w = g.width(&words, Font::Tiny) + 1.0;
             let at = |x: f32, y| rect(x.clamp(32.0, 360.0 - w), y, w, 16.0);
@@ -291,8 +302,9 @@ impl App {
                 at(x - w - 9.0, y - 6.0),
             ];
             // 지금이 가장 높으면 「지금」 하나로 충분하다
-            if last.is_none_or(|(now, _)| x < now - 6.0) {
-                write(&words, Font::Tiny, Align::Left, t.text, &places);
+            let past = last.is_none_or(|(now, _)| x < now - 6.0 || percent.round() > self.mem.percent.round());
+            if past && !write(&words, Font::Tiny, Align::Left, t.text, &places) {
+                g.text(&format!("{words}까지 찼어요"), SPOT, Font::Tiny, Align::Left, t.text);
             }
         }
         // 그날의 기준은 남기지 않으므로, 지난날에는 지금 기준을 그었다고 밝힌다
@@ -355,8 +367,10 @@ struct Axis {
 
 impl Axis {
     fn of(d: &Day) -> Self {
-        let first = d.flow.keys().next().map(|slot| slot * SLOT).into_iter().chain(d.boosted.iter().copied()).min();
-        Axis { from: if first.is_some_and(|m| m < 6 * 60) { 0 } else { 6 } }
+        let flow = d.flow.keys().map(|slot| slot * SLOT);
+        let peak = d.peak.iter().filter_map(|p| minutes(&p.1));
+        let early = flow.chain(peak).chain(d.boosted.iter().copied()).any(|m| m < 6 * 60);
+        Axis { from: if early { 0 } else { 6 } }
     }
 
     fn x(&self, minutes: f32) -> f32 {
@@ -369,13 +383,17 @@ impl Axis {
         FLOOR - ((percent - 20.0) / 80.0).max(0.0) * (FLOOR - CEILING)
     }
 
-    /// 이어 그릴 점들. PC 를 껐던 동안은 끊는다.
-    fn points(&self, d: &Day) -> Vec<Vec<(f32, f32)>> {
+    /// 이어 그릴 점들. PC 를 껐던 동안은 끊는다. 칸에는 5분 동안 가장 높았던 값이 남으므로,
+    /// 오늘은 지금(자정부터 몇 분, 사용률)까지 따로 잇는다.
+    fn points(&self, d: &Day, now: Option<(u16, f32)>) -> Vec<Vec<(f32, f32)>> {
         let mut runs: Vec<Vec<(f32, f32)>> = vec![];
         let mut before = None;
-        for (&slot, &percent) in &d.flow {
-            let at = (self.x(((slot * SLOT) as f32) + SLOT as f32 / 2.0), Self::y(percent as f32));
-            match runs.last_mut().filter(|_| before.is_some_and(|b| slot - b <= 3)) {
+        let kept = d.flow.iter().map(|(&slot, &v)| (slot, slot as f32 * SLOT as f32 + SLOT as f32 / 2.0, v as f32));
+        for (slot, m, percent) in kept.chain(now.map(|(m, v)| (m / SLOT, m as f32, v))) {
+            // 지금은 마지막 칸의 가운데보다 앞설 수도 있다
+            let last = runs.last().and_then(|run| run.last()).map_or(0.0, |p| p.0 + 1.0);
+            let at = (self.x(m).max(last).min(360.0), Self::y(percent));
+            match runs.last_mut().filter(|_| before.is_some_and(|b| slot.saturating_sub(b) <= 3)) {
                 Some(run) => run.push(at),
                 None => runs.push(vec![at]),
             }
@@ -446,8 +464,24 @@ mod tests {
         };
         // 껐던 동안은 이어 그리지 않고, 새벽에 쓴 날만 0시부터 그린다
         let d = day(&[108, 109, 112, 120]);
-        let runs = Axis::of(&d).points(&d);
+        let runs = Axis::of(&d).points(&d, None);
         assert_eq!((Axis::of(&d).from, runs.iter().map(Vec::len).collect::<Vec<_>>()), (6, vec![3, 2]));
+        // 이전 버전은 가장 많이 찬 때만 남겼다. 그때도 그래프 안에 들어와야 한다.
+        let mut old = d.clone();
+        old.peak = Some((95.0, "05:10".into()));
+        assert_eq!(Axis::of(&old).from, 0);
+        // 방금 부스트했어도 그 앞의 높은 값은 남고, 끝은 지금 값이다
+        let axis = Axis { from: 6 };
+        for (m, runs_want, len) in [(600, 2, 2), (602, 2, 2), (604, 2, 2), (700, 3, 2)] {
+            let runs = axis.points(&d, Some((m, 30.0)));
+            let end = &runs[runs.len() - 1];
+            assert_eq!((runs.len(), end.len()), (runs_want, len), "{m}");
+            assert_eq!(end[end.len() - 1].1, Axis::y(30.0), "{m}");
+            assert!(runs.iter().flatten().zip(runs.iter().flatten().skip(1)).all(|(a, b)| a.0 < b.0), "{m}");
+        }
+        assert_eq!(axis.points(&d, Some((600, 30.0)))[1][0].1, Axis::y(60.0));
+        let late = axis.points(&day(&[287]), Some((24 * 60 - 1, 30.0)));
+        assert!(late[0].iter().all(|p| p.0 <= 360.0));
         assert_eq!((Axis::of(&day(&[3, 288 / 2])).from, Axis::of(&Day::default()).from), (0, 6));
         assert_eq!((Axis { from: 6 }.x(6.0 * 60.0), Axis { from: 6 }.x(24.0 * 60.0)), (32.0, 360.0));
         assert_eq!([Axis::y(100.0), Axis::y(20.0), Axis::y(3.0)], [CEILING, FLOOR, FLOOR]);

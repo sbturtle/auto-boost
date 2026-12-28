@@ -154,10 +154,13 @@ impl App {
     }
 
     pub fn saw_servers(&mut self, finder: Finder, mut seen: Seen) {
+        // 쓰는 메모리는 계속 바뀐다. 누르려는 줄이 뒤바뀌지 않게, 창에 손을 대고 있는 동안에는 보이던 차례를 지킨다.
+        let keyed = self.ring && matches!(self.focus, Some(Ctl::Visit(_) | Ctl::Halt(_)));
         let s = &mut self.servers;
         s.finder = Some(finder);
-        // 쓰는 메모리는 계속 바뀐다. 보고 있는 동안 줄이 뒤바뀌지 않게, 이미 보이던 서버는 그 차례를 지킨다.
-        seen.servers.sort_by_key(|x| s.all().iter().position(|y| y.same(x)).unwrap_or(usize::MAX));
+        if self.pointed || keyed || s.sure.is_some() || s.stopping.is_some() {
+            seen.servers.sort_by_key(|x| s.all().iter().position(|y| y.same(x)).unwrap_or(usize::MAX));
+        }
         if let Some(port) = s.back.take() {
             let by = seen.servers.iter().find(|s| s.ports.contains(&port)).map(|s| &s.by);
             s.said = Some((

@@ -186,7 +186,7 @@ enum News {
     Found(Option<Found>),
     /// 비울 수 있는 용량과, 화면을 보면서 기다린 것인지
     Weighed(Survey, bool),
-    Swept(Vec<Kind>, Swept, Survey),
+    Swept(Vec<(Kind, Swept)>, Survey),
     Picture(Taken),
     Servers(Box<Finder>, Seen),
     Eaters(Box<Eaters>, Vec<(String, u64)>),
@@ -254,6 +254,8 @@ struct App {
     buffer: Option<Buffer>,
     theme: Theme,
     hover: Option<Ctl>,
+    /// 마우스가 창 위에 있는지
+    pointed: bool,
     down: Option<Ctl>,
     focus: Option<Ctl>,
     /// 키보드로 옮겨 다닐 때만 초점 테두리를 보인다
@@ -343,6 +345,7 @@ impl App {
             buffer: None,
             theme: Theme::load(),
             hover: None,
+            pointed: false,
             down: None,
             focus: None,
             ring: false,
@@ -449,6 +452,7 @@ impl App {
             Verdict::Boost => self.boost(true),
             Verdict::Quiet => self.alarm.ease(),
             Verdict::Stop => {
+                self.alarm.ease();
                 self.watch = None;
                 self.stopped_at = Some(sys::clock_hhmm());
             }
@@ -611,7 +615,7 @@ impl App {
             }
             News::Found(r) => self.found(r),
             News::Weighed(survey, waited) => self.weighed(survey, waited),
-            News::Swept(kinds, done, survey) => self.swept(kinds, done, survey),
+            News::Swept(done, survey) => self.swept(done, survey),
             News::Picture(p) => self.took(p),
             News::Servers(finder, seen) => self.saw_servers(*finder, seen),
             News::Stuck(after, top) => {
@@ -633,9 +637,17 @@ impl App {
         false
     }
 
+    /// 확인할 차례가 아니어도 기준 아래로 내려온 것을 보면 다음에 다시 알릴 수 있게 한다
+    fn read_memory(&mut self) {
+        self.mem = sys::memory();
+        if self.mem.percent <= self.s.rules.threshold as f64 {
+            self.alarm.ease();
+        }
+    }
+
     /// 메모리를 다시 재고 트레이와 화면에 알린다
     fn measure(&mut self) {
-        self.mem = sys::memory();
+        self.read_memory();
         // 위젯만 떠 있을 때는 3초마다 잰다. 구석에서 숫자가 1초마다 바뀌면 눈에 거슬린다.
         let away = !self.open() || win::iconic(self.hwnd);
         let calm = away && self.cpu.percent.is_some();
@@ -1177,7 +1189,7 @@ fn show(hwnd: HWND, from_widget: bool) {
         });
     }
     app(|a| {
-        a.mem = sys::memory();
+        a.read_memory();
         a.cpu.measure(800);
         a.weigh_temp();
         a.autostart = sys::autostart();
@@ -1218,7 +1230,7 @@ fn hide(hwnd: HWND) {
     app(|a| {
         a.commit();
         a.show_sheet(Sheet::Home);
-        a.hover = None;
+        (a.hover, a.pointed) = (None, false);
         a.buffer = None;
         if !a.widget.shown {
             a.rest();
@@ -1381,12 +1393,13 @@ fn window(m: &Message) -> Option<LRESULT> {
         .is_some(),
         WM_MOUSEMOVE => app(|a| {
             track_leave(hwnd);
+            a.pointed = true;
             let (x, y) = at(point(l), a);
             a.mouse_move(x, y);
         })
         .is_some(),
         WM_MOUSELEAVE => app(|a| {
-            a.hover = None;
+            (a.hover, a.pointed) = (None, false);
             a.redraw();
         })
         .is_some(),

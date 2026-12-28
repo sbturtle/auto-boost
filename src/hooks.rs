@@ -110,6 +110,7 @@ mod on {
                 memory: memory.parse::<u64>().ok().map(|mb| mb << 20),
             });
         }
+        servers.sort_by_key(|s| std::cmp::Reverse(s.memory));
         Some(Seen { servers, hidden: 4 })
     }
     /// 사용자가 켜 둔 앱이 시험이나 소개 그림에 나오지 않게, `eaters` 파일에 적힌 앱만 있는 것으로 본다. 한 줄에 `이름|메모리(MB)` 를 적는다.

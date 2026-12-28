@@ -34,8 +34,8 @@ pub struct Clean {
     chosen: [bool; 4],
     /// 휴지통을 정말 비울지 다시 확인하는 중
     sure: bool,
-    /// 방금 비운 용량과, 남긴 것이 있으면 그 까닭
-    said: Option<(u64, String)>,
+    /// 방금 종류마다 비운 용량과, 남긴 것이 있으면 그 까닭
+    said: Option<([u64; 4], String)>,
 }
 
 impl Clean {
@@ -44,7 +44,7 @@ impl Clean {
     }
 
     /// 단추 자리에 크게 보여 줄 결과. 브라우저를 닫고 다시 정리할 수 있게, 비울 것이 남았으면 곧 물러난다.
-    fn result(&self) -> Option<u64> {
+    fn result(&self) -> Option<[u64; 4]> {
         let fresh = self.weighed_at.is_some_and(|at| sys::awake_ms().saturating_sub(at) < PROUD);
         self.said.as_ref().filter(|_| !self.sweeping && (fresh || self.sum() == 0)).map(|s| s.0)
     }
@@ -144,25 +144,30 @@ impl App {
         self.clean.said = None;
         self.behind(move || {
             let done = sweep(&kinds, quiet);
-            News::Swept(kinds, done, survey(quiet))
+            News::Swept(done, survey(quiet))
         });
     }
 
-    pub fn swept(&mut self, kinds: Vec<Kind>, done: Swept, survey: Survey) {
-        hooks::log(&format!("swept {kinds:?} {done:?}"));
+    pub fn swept(&mut self, done: Vec<(Kind, Swept)>, survey: Survey) {
+        hooks::log(&format!("swept {done:?}"));
         self.clean.sweeping = false;
         self.clean.survey = Some(survey);
         self.clean.weighed_at = Some(sys::awake_ms());
+        let tried = |kind| done.iter().any(|d| d.0 == kind);
         // 브라우저가 켜져 있으면 캐시를 쥐고 있다
-        let browser = kinds.contains(&Kind::Browser) && survey.of(Kind::Browser) > 0;
-        let left = match done.busy {
+        let browser = tried(Kind::Browser) && survey.of(Kind::Browser) > 0;
+        let left = match done.iter().map(|d| d.1.busy).sum::<usize>() {
             0 => String::new(),
             _ if browser => "브라우저를 닫으면 캐시도 비울 수 있어요".into(),
             n => format!("쓰는 중인 {n}개는 남겼어요"),
         };
-        self.clean.said = Some((done.freed, left));
+        let mut freed = [0; 4];
+        for (kind, swept) in &done {
+            freed[*kind as usize] = swept.freed;
+        }
+        self.clean.said = Some((freed, left));
         // 하나만 정리했는데 날짜를 적으면, 알아서 정리할 때 나머지까지 함께 미뤄진다
-        if Kind::SAFE.iter().all(|k| kinds.contains(k)) {
+        if Kind::SAFE.into_iter().all(tried) {
             self.s.tidied = Some(sys::today());
         }
         self.changed();
@@ -188,7 +193,7 @@ impl App {
         let free = sys::free_space().map(|(drive, free)| format!("{drive} 드라이브에 {} 남았어요", size(free)));
         let free = free.unwrap_or_default();
         let done = c.result();
-        if let Some(freed) = done {
+        if let Some(freed) = done.map(|d| d.iter().sum::<u64>()) {
             self.draw_host(g, SAYS, true);
             let words =
                 if freed > 0 { format!("{} 비웠어요", size(freed)) } else { "비울 것이 없었어요".into() };
@@ -220,7 +225,7 @@ impl App {
             let a = self.area(Ctl::Pick(k));
             self.draw_item(g, a.mid().1, name, (about, t.sub));
             // 방금 비웠으면 원래 없던 것과 다르게 적는다
-            let none = if done.is_some_and(|freed| freed > 0) && c.chosen(k) { "비움" } else { "없음" };
+            let none = if done.is_some_and(|freed| freed[k as usize] > 0) { "비움" } else { "없음" };
             let value = c.survey.map_or("…".into(), |s| if s.of(k) == 0 { none.into() } else { size(s.of(k)) });
             let ink = if c.chosen(k) && c.survey.is_some_and(|s| s.of(k) > 0) { t.blue_text } else { t.sub };
             let w = g.width(&value, Font::Label);
