@@ -49,7 +49,22 @@ pub struct Day {
     /// 메모리가 가장 많이 찬 때
     pub peak: Option<(f64, String)>,
     pub boosts: u32,
+    /// 부스트한 때(자정부터 몇 분)
+    pub boosted: Vec<u16>,
+    /// 메모리 사용률(%)의 흐름. 하루를 `SLOT` 분씩 나눈 칸의 번호와, 그 칸에서 가장 높았던 값.
+    pub flow: BTreeMap<u16, u8>,
     apps: BTreeMap<String, Use>,
+}
+
+/// 흐름 한 칸의 길이(분)
+pub const SLOT: u16 = 5;
+const DAY: u16 = 24 * 60;
+
+/// "14:20" 이 자정부터 몇 분인지
+pub fn minutes(at: &str) -> Option<u16> {
+    let (h, m) = at.split_once(':')?;
+    let (h, m) = (h.parse::<u16>().ok()?, m.parse::<u16>().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
 impl Day {
@@ -77,8 +92,12 @@ impl Day {
         all
     }
 
-    /// 메모리가 가장 많이 찬 때를 적는다
+    /// 메모리 사용률을 흐름에 더하고, 가장 많이 찬 때를 적는다
     fn fill(&mut self, percent: f64, at: String) {
+        if let Some(m) = minutes(&at) {
+            let slot = self.flow.entry(m / SLOT).or_default();
+            *slot = (*slot).max(percent.round().clamp(0.0, 100.0) as u8);
+        }
         if self.peak.as_ref().is_none_or(|p| percent > p.0) {
             self.peak = Some((percent, at));
         }
@@ -89,6 +108,12 @@ impl Day {
         if let Some((percent, at)) = &self.peak {
             s += &format!("peak={percent:.1},{at}\n");
         }
+        let line = |name: &str, all: Vec<String>| match all.is_empty() {
+            true => String::new(),
+            false => format!("{name}={}\n", all.join(" ")),
+        };
+        s += &line("flow", self.flow.iter().map(|(slot, percent)| format!("{slot}:{percent}")).collect());
+        s += &line("boosted", self.boosted.iter().map(u16::to_string).collect());
         for (name, u) in &self.apps {
             s += &format!("app={:.0},{:.1},{:.0},{name}\n", u.front, u.cpu, u.memory);
         }
@@ -105,6 +130,17 @@ impl Day {
                 "room" => d.room = number(v).unwrap_or(0.0),
                 "boosts" => d.boosts = v.parse().unwrap_or(0),
                 "peak" => d.peak = v.split_once(',').and_then(|(p, at)| Some((number(p)?, at.to_string()))),
+                "flow" => {
+                    let one = |w: &str| {
+                        let (slot, percent) = w.split_once(':')?;
+                        Some((slot.parse::<u16>().ok()?, percent.parse::<u8>().ok()?))
+                    };
+                    let good = |s: &(u16, u8)| s.0 < DAY / SLOT && s.1 <= 100;
+                    d.flow = v.split(' ').filter_map(one).filter(good).collect();
+                }
+                "boosted" => {
+                    d.boosted = v.split(' ').filter_map(|m| m.parse().ok()).filter(|m| *m < DAY).collect();
+                }
                 "app" => {
                     let mut parts = v.splitn(4, ',');
                     let mut next = || parts.next().and_then(number);
@@ -275,7 +311,11 @@ impl Recorder {
 
     pub fn boosted(&self) {
         if self.running.is_some() {
-            self.book().day.boosts += 1;
+            let (date, time) = sys::date_time();
+            let d = &mut self.book().day;
+            d.turn(date); // 자정이 막 지났거나, 자는 동안 날이 바뀌었을 수 있다
+            d.boosts += 1;
+            d.boosted.extend(minutes(&time));
         }
     }
 
@@ -398,6 +438,12 @@ mod tests {
             d.fill(percent, at.into());
         }
         assert_eq!(d.peak, Some((91.0, "14:20".into())));
+        // 흐름은 5분에 한 칸이고, 칸마다 가장 높았던 값을 남긴다
+        for (percent, at) in [(71.4, "14:21"), (88.6, "14:24"), (69.0, "14:25")] {
+            d.fill(percent, at.into());
+        }
+        let flow: Vec<_> = d.flow.into_iter().collect();
+        assert_eq!(flow, [(108, 62), (172, 91), (173, 69), (180, 91), (192, 70)]);
     }
 
     #[test]
@@ -406,6 +452,9 @@ mod tests {
         seen("쉼표, 등호= 든 앱", &[("나", 1.5, 20.0)]).write(&mut d);
         d.fill(50.0, "09:00".into());
         d.boosts = 3;
+        d.boosted = vec![0, 870, 1439];
+        d.fill(3.0, "23:59".into());
+        assert_eq!(d.flow.len(), 2);
         assert_eq!(Day::parse(d.date, &d.format()), d);
         assert_eq!(Day::parse(d.date, &Day::on(d.date).format()), Day::on(d.date));
         // 앱을 재기 전에 메모리 최고치나 부스트만 적은 날도 저장할 것이 있다
@@ -415,6 +464,12 @@ mod tests {
         // 깨진 줄은 버리고 나머지는 살린다
         let bad = "samples=x\napp=1,2\napp=NaN,1,1,가\napp=-3,1,1,나\napp=5,1,1,\napp=5,0,0,다\n쓰레기";
         assert_eq!(Day::parse(d.date, bad).top(By::Time, 5), [("다", 5.0)]);
+        let half = Day::parse(d.date, "flow=3:50 288:9 4:101 x:1 5: 6 7:70\nboosted=1440 12 -1 x");
+        assert_eq!((half.flow, half.boosted), (BTreeMap::from([(3, 50), (7, 70)]), vec![12]));
+        assert_eq!(
+            [minutes("00:00"), minutes("23:59"), minutes("24:00"), minutes("9")],
+            [Some(0), Some(1439), None, None]
+        );
     }
 
     #[test]

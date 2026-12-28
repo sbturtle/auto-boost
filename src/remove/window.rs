@@ -167,13 +167,13 @@ impl App {
 
     fn words(&self) -> (&'static str, &'static str) {
         match self.step {
-            Step::Ask => ("자동 부스트를 지울까요?", "아래 항목을 지우면 되돌릴 수 없어요"),
+            Step::Ask => ("비오리를 지울까요?", "아래 항목을 지우면 되돌릴 수 없어요"),
             Step::Busy => ("지우는 중이에요", "잠시만 기다려 주세요"),
             Step::Done => ("깔끔하게 지웠어요", "이 삭제 프로그램도 이제 지워도 돼요"),
             Step::Left => ("지우지 못한 것이 있어요", "잠시 뒤에 다시 눌러 주세요"),
-            Step::Unsure => ("확인하지 못한 파일이 남았어요", "자동 부스트의 파일이면 직접 지워 주세요"),
-            Step::Running => ("자동 부스트를 끝내지 못했어요", "트레이 아이콘에서 직접 끝낸 뒤 다시 눌러 주세요"),
-            Step::Nothing => ("지울 것이 없어요", "이 PC에서 자동 부스트를 찾지 못했어요"),
+            Step::Unsure => ("확인하지 못한 파일이 남았어요", "비오리의 파일이면 직접 지워 주세요"),
+            Step::Running => ("비오리를 끝내지 못했어요", "트레이 아이콘에서 직접 끝낸 뒤 다시 눌러 주세요"),
+            Step::Nothing => ("지울 것이 없어요", "이 PC에서 비오리를 찾지 못했어요"),
         }
     }
 
@@ -205,8 +205,8 @@ impl App {
         g.fill(rect(0.0, 0.0, W, H), 0.0, t.sheet);
         let mid = W / 2.0;
         g.fill(rect(mid - 46.0, 81.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
-        let duck = Look { pet: Pet::Duck, tint: None, own: None };
-        pet::draw(g, duck, (mid, 78.0), 0.0, (-2.6, 2.6), !matches!(self.step, Step::Done | Step::Nothing));
+        let host = Look { pet: Pet::Biori, tint: None, own: None };
+        pet::draw_still(g, host, (mid, 78.0), (-2.6, 2.6), !matches!(self.step, Step::Done | Step::Nothing));
         let (title, about) = self.words();
         let bad = matches!(self.step, Step::Left | Step::Unsure | Step::Running);
         g.text(title, rect(0.0, 114.0, W, 26.0), Font::Head, Align::Center, t.text);
@@ -293,7 +293,7 @@ pub fn run() -> Result<()> {
     // 띄울 화면에 먼저 만들어야 그 화면의 배율을 알 수 있다
     let hwnd = win::create(win::New {
         class: CLASS,
-        title: "자동 부스트 지우기",
+        title: "비오리 지우기",
         style: STYLE,
         extra: WINDOW_EX_STYLE(0),
         at: (area.left, area.top),

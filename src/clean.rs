@@ -198,17 +198,14 @@ pub fn survey(quiet: bool) -> Survey {
     s
 }
 
-/// 고른 것을 지운다. 되돌릴 수 없다.
-pub fn sweep(kinds: &[Kind], quiet: bool) -> Swept {
+/// 고른 것을 지우고 무엇을 얼마나 비웠는지 돌려준다. 되돌릴 수 없다.
+pub fn sweep(kinds: &[Kind], quiet: bool) -> Vec<(Kind, Swept)> {
     if quiet {
         sys::step_back();
     }
-    let Some(home) = home() else { return Swept::default() };
-    let (now, hands) = (SystemTime::now(), if quiet { 1 } else { 4 });
-    kinds.iter().fold(Swept::default(), |done, kind| {
-        let more = clear(&home, *kind, now, hands);
-        Swept { freed: done.freed + more.freed, busy: done.busy + more.busy }
-    })
+    let (home, now, hands) = (home(), SystemTime::now(), if quiet { 1 } else { 4 });
+    let clear = |kind| home.as_ref().map_or(Swept::default(), |home| clear(home, kind, now, hands));
+    kinds.iter().map(|&kind| (kind, clear(kind))).collect()
 }
 
 fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize) -> Swept {
