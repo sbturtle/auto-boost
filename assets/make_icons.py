@@ -1,4 +1,4 @@
-"""on.ico / off.ico 를 다시 만들 때만 쓴다: python make_icons.py (Windows 와 Rust, Pillow 필요)
+"""on.ico / off.ico 를 다시 만들 때만 쓴다: python make_icons.py (Windows, Rust, Pillow 필요)
 
 그림은 앱이 캐릭터를 그리는 코드로 그린다(src/pet.rs 의 시험 `아이콘을_그린다`). 여기서는 줄이고 모서리를 둥글린다.
 """

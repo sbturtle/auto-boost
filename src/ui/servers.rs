@@ -155,7 +155,11 @@ impl App {
 
     pub fn saw_servers(&mut self, finder: Finder, mut seen: Seen) {
         // 쓰는 메모리는 계속 바뀐다. 누르려는 줄이 뒤바뀌지 않게, 창에 손을 대고 있는 동안에는 보이던 차례를 지킨다.
-        let keyed = self.ring && matches!(self.focus, Some(Ctl::Visit(_) | Ctl::Halt(_)));
+        let chosen = match self.focus {
+            Some(Ctl::Visit(i) | Ctl::Halt(i)) => self.servers.at(i).cloned(),
+            _ => None,
+        };
+        let keyed = self.ring && chosen.is_some();
         let s = &mut self.servers;
         s.finder = Some(finder);
         if self.pointed || keyed || s.sure.is_some() || s.stopping.is_some() {
@@ -177,8 +181,21 @@ impl App {
         if s.sure.as_ref().is_some_and(gone) {
             s.sure = None;
         }
+        if let Some(chosen) = chosen {
+            self.follow(&chosen);
+        }
         self.refocus();
         self.redraw();
+    }
+
+    /// 차례가 바뀌어도 초점은 고른 서버를 따라간다. 엉뚱한 서버를 열지 않게, 마우스로 고른 서버가 안 보이면 초점을 거둔다.
+    fn follow(&mut self, chosen: &Server) {
+        let row = (0..SHOWN).find(|&i| self.servers.at(i).is_some_and(|s| s.same(chosen)));
+        self.focus = match (self.focus, row) {
+            (Some(Ctl::Visit(_)), Some(i)) => Some(Ctl::Visit(i)),
+            (Some(Ctl::Halt(_)), Some(i)) => Some(Ctl::Halt(i)),
+            (focus, _) => focus.filter(|_| self.ring),
+        };
     }
 
     pub fn stopped_server(&mut self, server: Server, how: Stopped) {

@@ -252,6 +252,12 @@ impl App {
             }
         };
         trace(2.0, t.blue);
+        let last = runs.last().and_then(|run| run.last()).copied().filter(|_| today);
+        if let Some(at) = last {
+            g.dot(at, 6.0, t.panel);
+            g.dot(at, 4.5, if self.mem.percent as f32 > line { t.over.1 } else { t.blue });
+        }
+        // 방금 기준을 넘은 곳이 지금을 나타내는 점에 가리지 않게 나중에 그린다
         let _ = g.inside(&above, || {
             trace(2.4, t.over.1);
             Ok(())
@@ -272,10 +278,7 @@ impl App {
             }
             place.is_some()
         };
-        let last = runs.last().and_then(|run| run.last()).copied().filter(|_| today);
         if let Some((x, y)) = last {
-            g.dot((x, y), 6.0, t.panel);
-            g.dot((x, y), 4.5, t.blue);
             let words = format!("지금 {:.0}%", self.mem.percent);
             let w = g.width(&words, Font::Axis) + 1.0;
             let at = |x, y| rect(x, y, w, 16.0);
@@ -399,9 +402,9 @@ impl Axis {
             }
             before = Some(slot);
         }
-        // 한 칸뿐이어도 보이게 한다
+        // 한 칸뿐이어도 보이게 앞으로 조금 늘린다. 끝점은 지금을 나타내는 점의 자리라서 옮기지 않는다.
         for run in runs.iter_mut().filter(|r| r.len() == 1) {
-            run.push((run[0].0 + 1.5, run[0].1));
+            run.insert(0, ((run[0].0 - 1.5).max(32.0), run[0].1));
         }
         runs
     }
@@ -482,6 +485,9 @@ mod tests {
         assert_eq!(axis.points(&d, Some((600, 30.0)))[1][0].1, Axis::y(60.0));
         let late = axis.points(&day(&[287]), Some((24 * 60 - 1, 30.0)));
         assert!(late[0].iter().all(|p| p.0 <= 360.0));
+        // 한참 쉬었다가 자정 직전에 켜도 지금을 나타내는 점은 제자리에 있다
+        let alone = axis.points(&d, Some((24 * 60 - 1, 30.0)));
+        assert_eq!(alone[2][1].0, axis.x(24.0 * 60.0 - 1.0));
         assert_eq!((Axis::of(&day(&[3, 288 / 2])).from, Axis::of(&Day::default()).from), (0, 6));
         assert_eq!((Axis { from: 6 }.x(6.0 * 60.0), Axis { from: 6 }.x(24.0 * 60.0)), (32.0, 360.0));
         assert_eq!([Axis::y(100.0), Axis::y(20.0), Axis::y(3.0)], [CEILING, FLOOR, FLOOR]);

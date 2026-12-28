@@ -96,7 +96,7 @@ mod on {
             servers.push(Server {
                 pid: i as u32,
                 born: 0,
-                link: (!kind.is_empty()).then(String::new),
+                link: (!kind.is_empty()).then(|| format!("http://localhost:{}", ports[0])),
                 ports,
                 name: name.into(),
                 kind: (!kind.is_empty()).then(|| &*kind.to_string().leak()),
