@@ -211,6 +211,15 @@ pub fn draw(g: &Gfx, look: Look, at: (f32, f32), lean: f32, (w, h): (f32, f32), 
     show(g, look, (at.0 + pose.x * w, at.1 + pose.y * h), lean + pose.tilt.to_radians(), (w, h), pose);
 }
 
+/// 「내 그림」이 다 들어가야 하는 자리
+const OWN_ROOM: (f32, f32) = (34.0, 27.0);
+
+/// 「내 그림」의 아래쪽이 물에 잠기는 깊이. 가로로 긴 그림은 높이가 낮아서, 똑같이 담그면 물에 가려 보이지 않는다.
+fn sink(own: &Picture) -> f32 {
+    let tall = OWN_ROOM.1.min(OWN_ROOM.0 * own.h as f32 / own.w as f32);
+    6.5 * tall / OWN_ROOM.1 - 1.5
+}
+
 /// 가만히 있는 모습을 그린다. 화면에서 말을 거는 캐릭터에 쓴다.
 pub fn draw_still(g: &Gfx, look: Look, at: (f32, f32), size: (f32, f32), awake: bool) {
     draw(g, look, at, 0.0, size, &Pose::rest(look.pet, awake));
@@ -254,7 +263,7 @@ fn show(g: &Gfx, look: Look, at: (f32, f32), turn: f32, (w, h): (f32, f32), pose
             }
         }
         if let (Pet::Own, Some(own)) = (look.pet, look.own) {
-            g.picture(own, (0.0, 5.0), (34.0, 27.0));
+            g.picture(own, (0.0, sink(own)), OWN_ROOM);
         }
     });
 }
@@ -419,7 +428,7 @@ fn open(p: &[(f32, f32)]) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::{rect, sketch};
+    use crate::gfx::rect;
     use moves::{BACK, GLAD};
 
     /// `busy` 뒤에 부스트가 끝나는 동작을 10ms 마다 보고, 멈출 때까지 걸린 시간을 돌려준다
@@ -572,7 +581,7 @@ mod tests {
         let (day, wet) = ((rgb(0xCFE6FF), rgb(0x9CCBFF)), (rgb(0x3F8CFA), rgb(0x1552CF)));
         let (dim, gray) = ((rgb(0xC3CAD4), rgb(0xAEB7C3)), (rgb(0x8A95A3), rgb(0x6B7582)));
         for (name, sky, water, awake) in [("on", day, wet, true), ("off", dim, gray, false)] {
-            let pixels = sketch((1024, 1024), 384, |g| {
+            let pixels = Gfx::new().unwrap().pixels((1024, 1024), 384, |g| {
                 let all = g.rounded(rect(0.0, 0.0, SIDE, SIDE), 0.0)?;
                 g.pour(&all, &[(0.0, sky.0), (170.0, sky.1)])?;
                 let look = Look { pet: Pet::Biori, tint: None, own: None };
@@ -582,7 +591,7 @@ mod tests {
                 let sea = g.path(&wave.chain(ends).collect::<Vec<_>>(), true)?;
                 g.pour(&sea, &[(LINE - 10.0, water.0), (SIDE, water.1)])
             });
-            std::fs::write(to.join(format!("{name}.bgra")), pixels).unwrap();
+            std::fs::write(to.join(format!("{name}.bgra")), pixels.unwrap()).unwrap();
         }
     }
 
@@ -599,7 +608,7 @@ mod tests {
             Pet::ALL.into_iter().filter(|p| p.act().is_some() && (only.is_empty() || only == p.key())).collect();
         let (w, h, columns) = (66.0, 74.0, 24);
         let size = ((w * columns as f32 * 2.0) as i32, (h * pets.len() as f32 * 2.0) as i32);
-        let pixels = sketch(size, 192, |g| {
+        let pixels = Gfx::new().unwrap().pixels(size, 192, |g| {
             for (row, pet) in pets.iter().enumerate() {
                 let mut column = 0;
                 film(*pet, busy, won, |t, a| {
@@ -618,6 +627,6 @@ mod tests {
             Ok(())
         });
         let head = [size.0.to_le_bytes(), size.1.to_le_bytes()].concat();
-        std::fs::write(to, [head, pixels].concat()).unwrap();
+        std::fs::write(to, [head, pixels.unwrap()].concat()).unwrap();
     }
 }

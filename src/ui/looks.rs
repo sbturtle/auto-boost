@@ -33,6 +33,16 @@ pub enum Ask {
     Tint,
 }
 
+/// 캐릭터가 꼭 있어야 하는 곳에서 `look` 대신 쓸 모습. 캐릭터나 그림이 없으면 비오리다.
+pub fn host(look: Look) -> Look {
+    let absent = look.pet == Pet::None || look.pet == Pet::Own && look.own.is_none();
+    if absent {
+        Look { pet: Pet::Biori, tint: None, own: None }
+    } else {
+        look
+    }
+}
+
 impl App {
     /// 지금 고른 캐릭터
     pub fn look(&self) -> Look<'_> {
@@ -41,13 +51,7 @@ impl App {
 
     /// 기록 화면에서 말하는 캐릭터. 위젯에 띄우지 않기로 했거나 그림이 없으면 비오리가 대신한다.
     pub fn host(&self) -> Look<'_> {
-        let look = self.look();
-        let absent = look.pet == Pet::None || look.pet == Pet::Own && look.own.is_none();
-        if absent {
-            Look { pet: Pet::Biori, tint: None, own: None }
-        } else {
-            look
-        }
+        host(self.look())
     }
 
     pub fn looks_area(&self, c: Ctl) -> Rect {
@@ -99,6 +103,7 @@ impl App {
         self.widget.actor.wear(self.s.pet);
         self.actor.wear(self.s.pet);
         self.widget.stale();
+        self.change_icons();
         self.changed();
     }
 

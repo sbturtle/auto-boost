@@ -12,6 +12,7 @@ mod clean;
 mod gfx;
 #[allow(unsafe_code)]
 mod hooks;
+mod icon;
 #[allow(unsafe_code)]
 mod net;
 mod pet;

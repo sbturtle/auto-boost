@@ -213,7 +213,7 @@ const UNDER: Rect = rect(CARD.x - 12.0, CARD.y - 8.0, CARD.w + 24.0, CARD.h + 24
 
 // ---------------------------------------------------------------- 자리
 
-fn dpi_at(m: HMONITOR) -> u32 {
+pub fn dpi_at(m: HMONITOR) -> u32 {
     hooks::dpi().unwrap_or_else(|| win::dpi_at(m))
 }
 
