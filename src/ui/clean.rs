@@ -1,16 +1,20 @@
 //! 디스크를 정리하는 화면. 무엇을 지울지는 `clean.rs` 가 정한다.
 
+use super::lane::{Gone, Lane};
 use super::page::chevron;
 use super::view::{size, W, WHITE};
 use super::*;
-use crate::clean::{survey, sweep, Kind, Survey, Swept};
+use crate::clean::{survey, sweep, Kind, Meter, Survey, Swept};
 use crate::gfx::{rect, rgb, Align, Font, Gfx, Rect};
 use crate::sys::Date;
+use std::sync::Arc;
 
 const L: f32 = 24.0;
 const R: f32 = W - 24.0;
 /// 정리한 결과를 알려 주는 말풍선
 const SAYS: Rect = rect(L + 64.0, 102.0, R - L - 64.0, 54.0);
+/// 정리하는 동안 하는 일을 적는 줄. 그 아래로 물길이 있다.
+const ABOVE: f32 = 97.0;
 const ITEMS: Rect = rect(16.0, 172.0, W - 32.0, 212.0);
 const ROW: f32 = 50.0;
 const REGULAR: Rect = rect(16.0, 394.0, W - 32.0, 58.0);
@@ -30,7 +34,16 @@ pub struct Clean {
     weighed_at: Option<u64>,
     /// 화면을 보면서 재는 것을 기다리는 중
     weighing: bool,
+    /// 몇 번째로 재는 것인지. 그사이 다시 재거나 정리했으면 먼저 잰 것은 버린다.
+    round: u32,
     pub sweeping: bool,
+    /// 정리하는 것들과, 다 하는 데 드는 품(얼마나 걸릴지 짐작할 수 없으면 없다), 시작한 때
+    jobs: Vec<Kind>,
+    cost: Option<u64>,
+    began: u64,
+    /// 재거나 정리하는 스레드가 어디까지 했는지
+    meter: Arc<Meter>,
+    lane: Lane,
     chosen: [bool; 4],
     /// 휴지통을 정말 비울지 다시 확인하는 중
     sure: bool,
@@ -46,7 +59,55 @@ impl Clean {
     /// 단추 자리에 크게 보여 줄 결과. 브라우저를 닫고 다시 정리할 수 있게, 비울 것이 남았으면 곧 물러난다.
     fn result(&self) -> Option<[u64; 4]> {
         let fresh = self.weighed_at.is_some_and(|at| sys::awake_ms().saturating_sub(at) < PROUD);
-        self.said.as_ref().filter(|_| !self.sweeping && (fresh || self.sum() == 0)).map(|s| s.0)
+        self.said.as_ref().filter(|_| !self.busy() && (fresh || self.sum() == 0)).map(|s| s.0)
+    }
+
+    /// 정리하는 중이거나, 끝나고 캐릭터가 물길의 끝으로 가는 중
+    fn busy(&self) -> bool {
+        self.sweeping || self.lane.landing
+    }
+
+    /// 물길을 보여 줄 때. 처음 재는 동안에도 보여 준다.
+    fn working(&self) -> bool {
+        self.busy() || self.survey.is_none() && self.said.is_none()
+    }
+
+    /// 어디까지 했는지. 짐작할 수 없으면 없다.
+    fn gone(&self) -> Option<Gone> {
+        let all = self.cost.filter(|_| self.busy())?;
+        // 재고 나서 파일이 늘었을 수도 있으니, 다 하기 전에는 끝에 닿지 않는다
+        let of = |spent: u64| (spent as f32 / all as f32).min(0.97);
+        let now = sys::awake_ms().saturating_sub(self.began) as f32 / 1_000.0;
+        Some(Gone { now, done: of(self.meter.spent()), aim: of(self.meter.aim()) })
+    }
+
+    /// 이번에 비운 용량
+    fn freed(&self) -> u64 {
+        self.jobs.iter().filter(|_| self.busy()).map(|k| self.meter.freed(*k)).sum()
+    }
+
+    /// 움직임 없이 제자리에 둔다
+    pub fn rest(&mut self) {
+        let (gone, freed) = (self.gone(), self.freed());
+        self.lane.settle(gone, freed);
+    }
+
+    /// 지금 하는 일
+    fn doing(&self) -> String {
+        if !self.busy() {
+            return "비울 것을 살펴보는 중".into();
+        }
+        let (kind, erasing) = self.meter.now();
+        format!("{} {}", name(kind), if erasing { "비우는 중" } else { "살펴보는 중" })
+    }
+
+    /// 지금까지 한 만큼
+    fn so_far(&self) -> String {
+        match (self.lane.freed as u64, self.meter.looked()) {
+            (0, 0) => String::new(),
+            (0, files) => format!("{}개 확인", commas(files)),
+            (freed, _) => format!("{} 비움", size(freed)),
+        }
     }
 
     /// 고른 것들의 용량
@@ -72,8 +133,8 @@ impl App {
     pub fn clean_enabled(&self, c: Ctl) -> bool {
         self.sheet == Sheet::Clean
             && match c {
-                Ctl::Sweep => !self.clean.sweeping && self.clean.result().is_none() && self.clean.sum() > 0,
-                Ctl::Pick(_) => !self.clean.sweeping,
+                Ctl::Sweep => !self.clean.busy() && self.clean.result().is_none() && self.clean.sum() > 0,
+                Ctl::Pick(_) => !self.clean.busy(),
                 _ => true,
             }
     }
@@ -120,8 +181,21 @@ impl App {
         let old = c.survey.is_none() || c.weighed_at.is_none_or(|at| now - at > MINUTE);
         if self.sheet == Sheet::Clean && old && !c.weighing && !c.sweeping {
             (c.weighing, c.weighed_at) = (true, Some(now));
-            self.behind(|| News::Weighed(survey(false), true));
+            self.weigh(false);
         }
+    }
+
+    /// 비울 수 있는 용량을 잰다
+    fn weigh(&mut self, quiet: bool) {
+        let c = &mut self.clean;
+        let meter = Arc::new(Meter::default());
+        c.round += 1;
+        let round = c.round;
+        // 방금 정리한 결과를 아직 보여 주고 있으면 그대로 둔다
+        if !c.busy() {
+            c.meter = meter.clone();
+        }
+        self.behind(move || News::Weighed(survey(quiet, &meter), round));
     }
 
     /// 창에 보이는 임시 파일의 용량은 한나절에 한 번만 잰다
@@ -129,33 +203,43 @@ impl App {
         let now = sys::awake_ms();
         if self.clean.weighed_at.is_none_or(|at| now - at > 12 * 60 * MINUTE) {
             self.clean.weighed_at = Some(now);
-            self.behind(|| News::Weighed(survey(true), false));
+            self.weigh(true);
         }
     }
 
-    pub fn weighed(&mut self, survey: Survey, waited: bool) {
-        self.clean.survey = Some(survey);
-        self.clean.weighing &= !waited;
-        self.redraw();
+    pub fn weighed(&mut self, survey: Survey, round: u32) {
+        if round == self.clean.round {
+            self.clean.survey = Some(survey);
+            self.clean.weighing = false;
+            self.redraw();
+        }
     }
 
     fn sweep(&mut self, kinds: Vec<Kind>, quiet: bool) {
-        self.clean.sweeping = true;
-        self.clean.said = None;
-        self.behind(move || {
-            let done = sweep(&kinds, quiet);
-            News::Swept(done, survey(quiet))
-        });
+        let (c, meter) = (&mut self.clean, Arc::new(Meter::default()));
+        (c.sweeping, c.weighing, c.said) = (true, false, None);
+        (c.round, c.meter, c.began) = (c.round + 1, meter.clone(), sys::awake_ms());
+        c.cost = c.survey.as_ref().and_then(|s| s.cost(&kinds));
+        (c.jobs, c.lane) = (kinds.clone(), Lane::new(c.cost.is_some()));
+        self.behind(move || News::Swept(sweep(&kinds, quiet, &meter), quiet));
+        if self.open() {
+            self.animate();
+        }
     }
 
-    pub fn swept(&mut self, done: Vec<(Kind, Swept)>, survey: Survey) {
+    pub fn swept(&mut self, done: Vec<(Kind, Swept)>, quiet: bool) {
         hooks::log(&format!("swept {done:?}"));
         self.clean.sweeping = false;
-        self.clean.survey = Some(survey);
+        self.clean.lane.landing = self.sheet == Sheet::Clean && self.open();
         self.clean.weighed_at = Some(sys::awake_ms());
+        // 다시 재는 데 몇 초가 걸리기도 해서, 결과부터 알리고 뒤에서 잰다
+        if let Some(s) = &mut self.clean.survey {
+            s.less(&done);
+        }
+        self.weigh(quiet);
         let tried = |kind| done.iter().any(|d| d.0 == kind);
         // 브라우저가 켜져 있으면 캐시를 쥐고 있다
-        let browser = tried(Kind::Browser) && survey.of(Kind::Browser) > 0;
+        let browser = done.iter().any(|d| d.0 == Kind::Browser && d.1.busy > 0);
         let left = match done.iter().map(|d| d.1.busy).sum::<usize>() {
             0 => String::new(),
             _ if browser => "브라우저를 닫으면 캐시도 비울 수 있어요".into(),
@@ -181,6 +265,19 @@ impl App {
         }
     }
 
+    /// 물길을 움직이고 달라지는 곳만 다시 그린다. 보고 있을 때만 움직인다.
+    pub fn swim(&mut self, dt: f32) -> Option<u32> {
+        let seen = self.sheet == Sheet::Clean && !win::iconic(self.hwnd);
+        if !seen || !self.clean.working() {
+            self.clean.lane.landing = false;
+            return None;
+        }
+        let (gone, freed) = (self.clean.gone(), self.clean.freed());
+        self.clean.lane.step(dt, gone, freed);
+        self.redraw_rows(ABOVE, ITEMS.y + ITEMS.h);
+        Some(33)
+    }
+
     /// 휴지통을 비울지 묻는 중에 다른 곳을 누르면 없던 일로 한다
     pub fn calm_clean(&mut self, pressed: Option<Ctl>) {
         self.clean.sure &= pressed == Some(Ctl::Sweep);
@@ -193,7 +290,11 @@ impl App {
         let free = sys::free_space().map(|(drive, free)| format!("{drive} 드라이브에 {} 남았어요", size(free)));
         let free = free.unwrap_or_default();
         let done = c.result();
-        if let Some(freed) = done.map(|d| d.iter().sum::<u64>()) {
+        if c.working() {
+            g.text(&c.doing(), rect(L, ABOVE, 240.0, 24.0), Font::Head, Align::Left, t.text);
+            g.text(&c.so_far(), rect(R - 120.0, ABOVE + 1.0, 120.0, 24.0), Font::Label, Align::Right, t.blue_text);
+            let _ = self.draw_lane(g, &c.lane);
+        } else if let Some(freed) = done.map(|d| d.iter().sum::<u64>()) {
             self.draw_host(g, SAYS, true);
             let words =
                 if freed > 0 { format!("{} 비웠어요", size(freed)) } else { "비울 것이 없었어요".into() };
@@ -201,11 +302,9 @@ impl App {
             g.text(&words, inside, Font::Result, Align::Left, t.blue_text);
             g.text(&free, rect(inside.x, SAYS.y + 29.0, inside.w, 19.0), Font::Small, Align::Left, t.sub);
         } else {
-            let head = match (c.sweeping, &c.survey) {
-                (true, _) => "정리하는 중…".to_string(),
-                (_, None) => "살펴보는 중…".to_string(),
-                _ if c.sum() == 0 => "비울 것이 없어요".to_string(),
-                _ => format!("{} 비울 수 있어요", size(c.sum())),
+            let head = match c.sum() {
+                0 => "비울 것이 없어요".to_string(),
+                sum => format!("{} 비울 수 있어요", size(sum)),
             };
             g.text(&head, rect(L, 105.0, 220.0, 24.0), Font::Head, Align::Left, t.text);
             g.text(&free, rect(L, 129.0, 224.0, 20.0), Font::Small, Align::Left, t.sub);
@@ -216,18 +315,22 @@ impl App {
         let all = c
             .survey
             .map_or("7일 넘게 안 쓴 것만".into(), |s| format!("7일 넘게 안 쓴 것만 · 전체 {}", size(s.temp)));
-        for (k, name, about) in [
-            (Kind::Temp, "임시 파일", all.as_str()),
-            (Kind::Reports, "오류 기록", "앱이 멈췄을 때 남은 것, 7일 지난 것만"),
-            (Kind::Browser, "브라우저 캐시", "로그인과 방문 기록은 그대로예요"),
-            (Kind::Bin, "휴지통", "비우면 되돌릴 수 없어요"),
+        for (k, about) in [
+            (Kind::Temp, all.as_str()),
+            (Kind::Reports, "앱이 멈췄을 때 남은 것, 7일 지난 것만"),
+            (Kind::Browser, "로그인과 방문 기록은 그대로예요"),
+            (Kind::Bin, "비우면 되돌릴 수 없어요"),
         ] {
             let a = self.area(Ctl::Pick(k));
-            self.draw_item(g, a.mid().1, name, (about, t.sub));
+            self.draw_item(g, a.mid().1, name(k), (about, t.sub));
+            // 비우는 동안에는 비운 만큼 줄어든다
+            let freed = if c.sweeping { c.meter.freed(k) } else { 0 };
+            let left = c.survey.map(|s| s.of(k).saturating_sub(freed));
             // 방금 비웠으면 원래 없던 것과 다르게 적는다
-            let none = if done.is_some_and(|freed| freed[k as usize] > 0) { "비움" } else { "없음" };
-            let value = c.survey.map_or("…".into(), |s| if s.of(k) == 0 { none.into() } else { size(s.of(k)) });
-            let ink = if c.chosen(k) && c.survey.is_some_and(|s| s.of(k) > 0) { t.blue_text } else { t.sub };
+            let emptied = freed > 0 || c.said.as_ref().is_some_and(|s| s.0[k as usize] > 0);
+            let none = if emptied { "비움" } else { "없음" };
+            let value = left.map_or("…".into(), |left| if left == 0 { none.into() } else { size(left) });
+            let ink = if c.chosen(k) && left.is_some_and(|left| left > 0) { t.blue_text } else { t.sub };
             let w = g.width(&value, Font::Label);
             g.text(&value, rect(a.x - 12.0 - w, a.y, w + 2.0, a.h), Font::Label, Align::Left, ink);
             self.draw_switch(g, Ctl::Pick(k), self.knobs[7 + k as usize]);
@@ -263,7 +366,7 @@ impl App {
 
         let (foot, color) = match &c.said {
             _ if c.sure => ("휴지통에 든 것까지 지워요. 되돌릴 수 없어요", t.bad),
-            Some((_, left)) if !c.sweeping && !left.is_empty() => (left.as_str(), t.text),
+            Some((_, left)) if !c.busy() && !left.is_empty() => (left.as_str(), t.text),
             _ => ("쓰는 중인 파일은 건드리지 않아요", t.sub),
         };
         g.text(foot, rect(0.0, 582.0, W, 20.0), Font::Small, Align::Center, color);
@@ -279,15 +382,31 @@ impl App {
     fn draw_sweep(&self, g: &Gfx) {
         let (t, a) = (&self.theme, self.area(Ctl::Sweep));
         if !self.enabled(Ctl::Sweep) {
-            let (words, ink) = if self.clean.sweeping { ("정리 중", t.blue_text) } else { ("정리하기", t.off) };
-            g.fill(a, 21.0, if self.clean.sweeping { t.chip } else { t.chip_off });
-            return g.text(words, a, Font::Strong, Align::Center, ink);
+            g.fill(a, 21.0, t.chip_off);
+            return g.text("정리하기", a, Font::Strong, Align::Center, t.off);
         }
         let (words, back) =
             if self.clean.sure { ("정말 비울까요?", rgb(0xD93A2B)) } else { ("정리하기", t.blue) };
         self.draw_button(g, Ctl::Sweep, back);
         g.text(words, a, Font::Strong, Align::Center, WHITE);
     }
+}
+
+fn name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Temp => "임시 파일",
+        Kind::Reports => "오류 기록",
+        Kind::Browser => "브라우저 캐시",
+        Kind::Bin => "휴지통",
+    }
+}
+
+/// 큰 수를 세 자리마다 끊어 적는다
+fn commas(n: u64) -> String {
+    let digits = n.to_string();
+    let cut =
+        |(i, c): (usize, char)| (i > 0 && (digits.len() - i).is_multiple_of(3)).then_some(',').into_iter().chain([c]);
+    digits.chars().enumerate().flat_map(cut).collect()
 }
 
 /// 다음에 알아서 정리할 날. 정리할 때가 됐으면 없다.
@@ -321,6 +440,11 @@ mod tests {
         assert_eq!(next(last, day(7)), None);
         assert_eq!(next(last, day(-1)), None); // PC 날짜가 거꾸로 갔다
         assert_eq!(next(None, day(0)), None);
+    }
+
+    #[test]
+    fn 큰_수는_끊어_적는다() {
+        assert_eq!([0, 999, 1000, 199_838, 1_234_567].map(commas), ["0", "999", "1,000", "199,838", "1,234,567"]);
     }
 
     #[test]
