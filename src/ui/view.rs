@@ -203,7 +203,9 @@ impl App {
             g.fill(rect(0.0, FOOT, W, H - FOOT), 0.0, self.theme.sheet);
             self.draw_tabs(g);
         }
-        if let (true, None, Some(c)) = (self.ring, &self.edit, self.focus) {
+        // 정리하는 동안과 결과가 나온 동안에는 「정리하기」가 없다
+        let focus = self.focus.filter(|&c| c != Ctl::Sweep || self.enabled(c));
+        if let (true, None, Some(c)) = (self.ring, &self.edit, focus) {
             let a = self.area(c).grow(3.0);
             let color = if a.y < top { WHITE } else { self.theme.blue };
             g.frame(a, (a.h / 2.0).min(16.0), 2.0, color);

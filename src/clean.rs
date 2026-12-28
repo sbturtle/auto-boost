@@ -10,7 +10,7 @@ use crate::{hooks, sys, win};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -32,6 +32,14 @@ const BROWSERS: [&str; 4] = [
     r"BraveSoftware\Brave-Browser\User Data",
 ];
 
+/// 파일 하나에 드는 품. 훑어보는 것을 1 로 치고, 쓰는 중인지 열어 보는 것과 지우는 것은 걸리는 시간을 재서 견준 값이다.
+const OPEN: u64 = 3;
+const ERASE: u64 = 8;
+/// 지울 때는 옮기기 전과 뒤에 한 번씩 열어 본다
+const REMOVE: u64 = OPEN * 2 + ERASE;
+/// 휴지통은 Windows 가 비워서 어디까지 했는지 알 수 없다. 다른 것과 함께 비우면 전체의 이만큼(%)으로 친다.
+const BIN: u64 = 15;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Temp,
@@ -51,12 +59,84 @@ impl Kind {
 pub struct Survey {
     /// 아직 쓰는 것까지 합친 임시 파일 전체
     pub temp: u64,
+    /// 그 전체를 잰 곳이 우리가 정리하는 폴더인지. 사용자가 임시 폴더를 옮겼으면 다르다.
+    ours: bool,
     sizes: [u64; 4],
+    /// 정리하는 데 드는 품
+    costs: [u64; 4],
 }
 
 impl Survey {
     pub fn of(&self, kind: Kind) -> u64 {
         self.sizes[kind as usize]
+    }
+
+    /// 고른 것을 다 정리하는 데 드는 품. 얼마나 걸릴지 짐작할 수 없으면 없다.
+    pub fn cost(&self, kinds: &[Kind]) -> Option<u64> {
+        let files: u64 = kinds.iter().map(|k| self.costs[*k as usize]).sum();
+        let bin = if kinds.contains(&Kind::Bin) { BIN } else { 0 };
+        (files > 0).then_some(files * 100 / (100 - bin))
+    }
+
+    /// 방금 비운 만큼 뺀다. 다시 재는 데는 시간이 걸려서 그동안 보여 줄 값이다.
+    pub fn less(&mut self, done: &[(Kind, Swept)]) {
+        for (kind, swept) in done {
+            let size = &mut self.sizes[*kind as usize];
+            *size = size.saturating_sub(swept.freed);
+            if *kind == Kind::Temp && self.ours {
+                self.temp = self.temp.saturating_sub(swept.freed);
+            }
+        }
+    }
+}
+
+/// 재거나 정리하는 일이 어디까지 갔는지. 일하는 스레드가 적고 창이 읽는다.
+#[derive(Default)]
+pub struct Meter {
+    /// 지금까지 들인 품과, 지금 지우는 묶음을 마쳤을 때의 품, 훑어본 파일의 수
+    spent: AtomicU64,
+    aim: AtomicU64,
+    looked: AtomicU64,
+    /// 종류마다 비운 용량
+    freed: [AtomicU64; 4],
+    /// 지금 정리하는 종류와, 살펴보기를 마치고 지우는 중인지
+    now: AtomicUsize,
+}
+
+impl Meter {
+    pub fn spent(&self) -> u64 {
+        self.spent.load(Ordering::Relaxed)
+    }
+
+    /// 묶음을 통째로 지우는 동안에는 어디까지 지웠는지 알 수 없다. 다 지우면 어디까지 하게 되는지는 안다.
+    pub fn aim(&self) -> u64 {
+        self.aim.load(Ordering::Relaxed)
+    }
+
+    pub fn looked(&self) -> u64 {
+        self.looked.load(Ordering::Relaxed)
+    }
+
+    pub fn freed(&self, kind: Kind) -> u64 {
+        self.freed[kind as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn now(&self) -> (Kind, bool) {
+        let now = self.now.load(Ordering::Relaxed);
+        (Kind::ALL[now / 2], now % 2 == 1)
+    }
+
+    fn turn_to(&self, kind: Kind, erasing: bool) {
+        self.now.store(kind as usize * 2 + erasing as usize, Ordering::Relaxed);
+    }
+
+    fn look(&self, files: u64) {
+        self.looked.fetch_add(files, Ordering::Relaxed);
+        self.spent.fetch_add(files, Ordering::Relaxed);
+    }
+
+    fn open(&self) {
+        self.spent.fetch_add(OPEN, Ordering::Relaxed);
     }
 }
 
@@ -72,6 +152,7 @@ pub struct Swept {
 struct Unit {
     path: PathBuf,
     size: u64,
+    files: u64,
     /// 안에 든 것 가운데 가장 나중에 쓴 때
     used: SystemTime,
 }
@@ -103,10 +184,10 @@ fn entries(folder: &Path) -> impl Iterator<Item = fs::DirEntry> {
 }
 
 /// 묶음들을 `hands` 개의 스레드로 나누어 잰다
-fn weigh_all(paths: &[PathBuf], hands: usize) -> Vec<Unit> {
+fn weigh_all(paths: &[PathBuf], hands: usize, meter: &Meter) -> Vec<Unit> {
     let next = AtomicUsize::new(0);
-    let work =
-        || std::iter::from_fn(|| paths.get(next.fetch_add(1, Ordering::Relaxed))).filter_map(|p| weigh(p)).collect();
+    let take = || paths.get(next.fetch_add(1, Ordering::Relaxed));
+    let work = || std::iter::from_fn(take).filter_map(|p| weigh(p, &|files| meter.look(files))).collect();
     std::thread::scope(|s| {
         let others: Vec<_> = (1..hands).map(|_| s.spawn(work)).collect();
         let mine: Vec<Unit> = work();
@@ -124,20 +205,31 @@ fn used(m: &Metadata) -> SystemTime {
 }
 
 /// 묶음 하나의 용량과 마지막으로 쓴 때. 다른 곳을 가리키는 바로 가기 폴더는 묶음으로 치지 않는다.
-fn weigh(path: &Path) -> Option<Unit> {
+/// 훑어본 파일의 수를 `seen` 에 조금씩 알린다.
+fn weigh(path: &Path, seen: &dyn Fn(u64)) -> Option<Unit> {
     let top = fs::symlink_metadata(path).ok().filter(|m| !m.is_symlink())?;
     let size = |m: &Metadata| if m.is_file() { m.len() } else { 0 };
-    let mut unit = Unit { path: path.into(), size: size(&top), used: used(&top) };
+    let mut unit = Unit { path: path.into(), size: size(&top), files: top.is_file() as u64, used: used(&top) };
+    seen(unit.files);
     let mut left = if top.is_dir() { vec![path.to_path_buf()] } else { vec![] };
     while let Some(folder) = left.pop() {
+        let mut told = unit.files;
         for e in entries(&folder) {
             let Ok(m) = e.metadata() else { continue };
             unit.size += size(&m);
             unit.used = unit.used.max(used(&m));
             if m.is_dir() {
                 left.push(e.path());
+            } else {
+                unit.files += 1;
+            }
+            // 파일이 한 폴더에 몰려 있어도 멈춰 보이지 않게 한다
+            if unit.files - told >= 200 {
+                seen(unit.files - told);
+                told = unit.files;
             }
         }
+        seen(unit.files - told);
     }
     Some(unit)
 }
@@ -176,7 +268,7 @@ fn browser_units(home: &Path) -> Vec<PathBuf> {
 }
 
 /// 얼마나 비울 수 있는지 잰다. `quiet` 이면 다른 일을 방해하지 않게 천천히 잰다.
-pub fn survey(quiet: bool) -> Survey {
+pub fn survey(quiet: bool, meter: &Meter) -> Survey {
     let hands = if quiet { 1 } else { 4 };
     if quiet {
         sys::step_back();
@@ -184,32 +276,41 @@ pub fn survey(quiet: bool) -> Survey {
     let mut s = Survey::default();
     let Some(home) = home() else { return s };
     let (now, temp) = (SystemTime::now(), trash_can(&home));
-    let sum = |all: &[Unit], old: bool| all.iter().filter(|u| !old || stale(u.used, now)).map(|u| u.size).sum();
-    let units = weigh_all(&temp_units(&home), hands);
+    let mut add = |kind: Kind, units: &[Unit]| {
+        let (mut size, mut cost) = (0, 0);
+        for u in units {
+            let fit = kind == Kind::Browser || stale(u.used, now);
+            size += if fit { u.size } else { 0 };
+            cost += u.files * if fit { 1 + REMOVE } else { 1 };
+        }
+        (s.sizes[kind as usize], s.costs[kind as usize]) = (size, cost);
+    };
+    let units = weigh_all(&temp_units(&home), hands, meter);
+    add(Kind::Temp, &units);
+    add(Kind::Reports, &weigh_all(&report_units(&home), hands, meter));
+    add(Kind::Browser, &weigh_all(&browser_units(&home), hands, meter));
+    s.sizes[Kind::Bin as usize] = hooks::bin().unwrap_or_else(win::bin_size);
     let shown = fs::canonicalize(std::env::temp_dir()).unwrap_or_default();
-    let same = straight(&home, &temp) && fs::canonicalize(&temp).is_ok_and(|t| t == shown);
-    s.temp = if same { sum(&units, false) } else { weigh(&shown).map_or(0, |u| u.size) };
-    s.sizes = [
-        sum(&units, true),
-        sum(&weigh_all(&report_units(&home), hands), true),
-        sum(&weigh_all(&browser_units(&home), hands), false),
-        hooks::bin().unwrap_or_else(win::bin_size),
-    ];
+    s.ours = straight(&home, &temp) && fs::canonicalize(&temp).is_ok_and(|t| t == shown);
+    let all = || units.iter().map(|u| u.size).sum();
+    s.temp = if s.ours { all() } else { weigh(&shown, &|files| meter.look(files)).map_or(0, |u| u.size) };
     s
 }
 
 /// 고른 것을 지우고 무엇을 얼마나 비웠는지 돌려준다. 되돌릴 수 없다.
-pub fn sweep(kinds: &[Kind], quiet: bool) -> Vec<(Kind, Swept)> {
+pub fn sweep(kinds: &[Kind], quiet: bool, meter: &Meter) -> Vec<(Kind, Swept)> {
     if quiet {
         sys::step_back();
     }
     let (home, now, hands) = (home(), SystemTime::now(), if quiet { 1 } else { 4 });
-    let clear = |kind| home.as_ref().map_or(Swept::default(), |home| clear(home, kind, now, hands));
+    let clear = |kind| home.as_ref().map_or(Swept::default(), |home| clear(home, kind, now, hands, meter));
     kinds.iter().map(|&kind| (kind, clear(kind))).collect()
 }
 
-fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize) -> Swept {
+fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize, meter: &Meter) -> Swept {
     let mut done = Swept::default();
+    let free = |size| meter.freed[kind as usize].fetch_add(size, Ordering::Relaxed);
+    meter.turn_to(kind, kind == Kind::Bin);
     let units = match kind {
         Kind::Temp => temp_units(home),
         Kind::Reports => report_units(home),
@@ -218,24 +319,35 @@ fn clear(home: &Path, kind: Kind, now: SystemTime, hands: usize) -> Swept {
             let size = hooks::bin().unwrap_or_else(win::bin_size);
             let emptied = hooks::empty_bin().unwrap_or_else(win::empty_bin);
             done.freed = if emptied { size } else { 0 };
+            free(done.freed);
             return done;
         }
     };
     let fit = |used| kind == Kind::Browser || stale(used, now);
-    for u in weigh_all(&units, hands).iter().filter(|u| fit(u.used)) {
-        match remove(home, &u.path, &fit) {
-            Some(freed) => done.freed += freed,
+    let units = weigh_all(&units, hands, meter);
+    meter.turn_to(kind, true);
+    let mut spent = meter.spent();
+    for u in units.iter().filter(|u| fit(u.used)) {
+        spent += u.files * REMOVE;
+        meter.aim.store(spent, Ordering::Relaxed);
+        match remove(home, &u.path, &fit, meter) {
+            Some(freed) => {
+                done.freed += freed;
+                free(freed);
+            }
             None => done.busy += 1,
         }
+        // 열어 보다가 그만두었어도 이 묶음은 끝났다
+        meter.spent.store(spent, Ordering::Relaxed);
     }
     done
 }
 
 /// 묶음 하나를 지우고 비운 용량을 돌려준다. 쓰는 중이거나, 마지막으로 쓴 때가 이제 `fit` 에 맞지 않으면 그대로 두고 None.
 /// 다른 묶음을 재는 동안 누가 썼을 수 있어서 모두 처음부터 다시 본다.
-fn remove(home: &Path, path: &Path, fit: &dyn Fn(SystemTime) -> bool) -> Option<u64> {
+fn remove(home: &Path, path: &Path, fit: &dyn Fn(SystemTime) -> bool, meter: &Meter) -> Option<u64> {
     let _road = road(home, path)?;
-    if !real(path) || !idle(path).is_some_and(fit) {
+    if !real(path) || !idle(path, meter).is_some_and(fit) {
         return None;
     }
     let temp = trash_can(home);
@@ -256,10 +368,10 @@ fn remove(home: &Path, path: &Path, fit: &dyn Fn(SystemTime) -> bool) -> Option<
         sys::rename_new(&aside, path);
         None
     };
-    if !idle(&aside).is_some_and(fit) {
+    if !idle(&aside, meter).is_some_and(fit) {
         return back();
     }
-    let size = || weigh(&aside).map_or(0, |u| u.size);
+    let size = || weigh(&aside, &|_| ()).map_or(0, |u| u.size);
     let all = size();
     let folder = fs::symlink_metadata(&aside).is_ok_and(|m| m.is_dir());
     if (if folder { fs::remove_dir_all(&aside) } else { fs::remove_file(&aside) }).is_ok() {
@@ -286,15 +398,16 @@ fn road(home: &Path, path: &Path) -> Option<Vec<File>> {
 
 /// 안에 든 것 가운데 가장 나중에 쓴 때. 하나라도 쓰는 중이거나 볼 수 없으면 None.
 /// 파일은 쥔 채로 보므로, 보는 사이에 남이 쓴 것을 놓치지 않는다.
-fn idle(path: &Path) -> Option<SystemTime> {
+fn idle(path: &Path, meter: &Meter) -> Option<SystemTime> {
     let m = fs::symlink_metadata(path).ok()?;
     if m.is_file() {
+        meter.open();
         return hold(path, &m)?.metadata().ok().map(|m| used(&m));
     }
     let mut last = used(&m);
     if m.is_dir() {
         for e in fs::read_dir(path).ok()? {
-            last = last.max(idle(&e.ok()?.path())?);
+            last = last.max(idle(&e.ok()?.path(), meter)?);
         }
     }
     Some(last)
@@ -339,7 +452,13 @@ mod tests {
         }
         /// 지금으로부터 `days` 일이 지났다고 치고 임시 파일을 지운다
         fn sweep(&self, days: u64) -> (u64, usize) {
-            let done = clear(&self.0, Kind::Temp, SystemTime::now() + Duration::from_secs(days * 86_400), 3);
+            let done = clear(
+                &self.0,
+                Kind::Temp,
+                SystemTime::now() + Duration::from_secs(days * 86_400),
+                3,
+                &Meter::default(),
+            );
             (done.freed, done.busy)
         }
         fn left(&self) -> Vec<String> {
@@ -360,6 +479,28 @@ mod tests {
     fn touch(p: &Path, days: u64) {
         let t = SystemTime::now() + Duration::from_secs(days * 86_400);
         OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn 비운_용량은_잰_곳에서만_뺀다() {
+        let done = [(Kind::Temp, Swept { freed: 300, busy: 0 })];
+        for (ours, left) in [(true, 700), (false, 1_000)] {
+            let mut s = Survey { temp: 1_000, ours, sizes: [300, 50, 0, 0], ..Default::default() };
+            s.less(&done);
+            assert_eq!((s.temp, s.of(Kind::Temp), s.of(Kind::Reports)), (left, 0, 50));
+        }
+    }
+
+    #[test]
+    fn 한_폴더에_몰린_파일도_훑는_동안_알린다() {
+        let room = Room::new("many");
+        for i in 0..450 {
+            room.put(&format!(r"many\{i}.tmp"), 1);
+        }
+        let told = std::cell::RefCell::new(vec![]);
+        let unit = weigh(&room.0.join(r"Temp\many"), &|files| told.borrow_mut().push(files)).unwrap();
+        assert_eq!((unit.files, unit.size), (450, 450));
+        assert_eq!(told.into_inner(), [0, 200, 200, 50]);
     }
 
     #[test]
@@ -460,13 +601,13 @@ mod tests {
         point(&r.0.join(r"Google\Chrome\User Data"), &real);
         point(&r.0.join(r"Microsoft\Edge\User Data\Default"), &real.join("Default"));
         for kind in [Kind::Temp, Kind::Reports, Kind::Browser] {
-            assert_eq!(clear(&r.0, kind, far, 2), Swept::default(), "{kind:?}");
+            assert_eq!(clear(&r.0, kind, far, 2, &Meter::default()), Swept::default(), "{kind:?}");
         }
         // 임시 폴더 자체가 바깥을 가리킨다
         fs::remove_dir(r.0.join(r"Temp\claude\proj")).unwrap();
         fs::remove_dir_all(r.0.join("Temp")).unwrap();
         point(&r.0.join("Temp"), &real);
-        assert_eq!(clear(&r.0, Kind::Temp, far, 2), Swept::default());
+        assert_eq!(clear(&r.0, Kind::Temp, far, 2, &Meter::default()), Swept::default());
         for name in ["one/keep", "ReportQueue/a/keep", "Default/Cache/keep"] {
             assert!(real.join(name).exists(), "{name}");
         }
@@ -527,7 +668,7 @@ mod tests {
                 }
                 stale(used, SystemTime::now())
             };
-            assert_eq!(remove(&r.0, &temp.join("folder"), &fit), None);
+            assert_eq!(remove(&r.0, &temp.join("folder"), &fit, &Meter::default()), None);
             assert!(old.exists());
             assert_eq!(r.left(), ["folder"]); // 이름도 처음대로 돌려놓는다
         }
@@ -545,7 +686,7 @@ mod tests {
                 }
                 stale(used, SystemTime::now())
             };
-            assert_eq!(remove(&r.0, &one, &fit), None);
+            assert_eq!(remove(&r.0, &one, &fit, &Meter::default()), None);
             assert_eq!(fs::read(&one).unwrap().len() > 4, new);
         }
         assert_eq!(r.left(), ["folder", "one"]);
@@ -562,7 +703,7 @@ mod tests {
             assert!(fs::rename(&proj, &away).is_err());
             true
         };
-        assert_eq!(remove(&r.0, &proj.join("work"), &fit), Some(4));
+        assert_eq!(remove(&r.0, &proj.join("work"), &fit, &Meter::default()), Some(4));
         assert!(tried.get() && !old.exists());
         // 재고 나서 이미 바꿔치기했으면 들어가지 않는다
         let real = r.0.join("real");
@@ -571,7 +712,7 @@ mod tests {
         fs::rename(&proj, &away).unwrap();
         point(&proj, &real);
         for p in ["work", r"work\keep"] {
-            assert_eq!(remove(&r.0, &proj.join(p), &|_| true), None, "{p}");
+            assert_eq!(remove(&r.0, &proj.join(p), &|_| true, &Meter::default()), None, "{p}");
         }
         assert!(real.join("work/keep").exists());
     }
@@ -588,7 +729,7 @@ mod tests {
             *writer.borrow_mut() = Some(file);
             true
         };
-        assert_eq!(remove(&r.0, &log, &fit), None);
+        assert_eq!(remove(&r.0, &log, &fit, &Meter::default()), None);
         assert_eq!((r.left(), fs::read(&log).unwrap().len()), (vec!["log".to_string()], 8));
     }
 
@@ -608,7 +749,7 @@ mod tests {
                 }
                 !moved
             };
-            assert_eq!(remove(&r.0, &path, &fit), None);
+            assert_eq!(remove(&r.0, &path, &fit, &Meter::default()), None);
             let left = r.left();
             assert!(left.len() == 2 && left[0].starts_with(ASIDE) && left[1] == "x", "{left:?}");
             let old = r.0.join("Temp").join(&left[0]);
@@ -626,7 +767,7 @@ mod tests {
         assert!(one.as_os_str().len() > 260 && folder.as_os_str().len() > 260);
         for path in [&one, &folder] {
             let last = std::cell::Cell::new(true);
-            assert_eq!(remove(&r.0, path, &|_| last.replace(false)), None); // 옮긴 뒤에 쓴 것을 알았다
+            assert_eq!(remove(&r.0, path, &|_| last.replace(false), &Meter::default()), None); // 옮긴 뒤에 쓴 것을 알았다
             assert!(path.exists() && !last.get());
         }
         assert_eq!(r.sweep(8), (7, 0));
@@ -650,8 +791,8 @@ mod tests {
         ];
         let caches = [put(&format!(r"{chrome}\Cache\x")), put(r"Mozilla\Firefox\Profiles\a\cache2\x")];
         let now = SystemTime::now();
-        assert_eq!(clear(&r.0, Kind::Browser, now, 2), Swept { freed: 4, busy: 0 });
-        assert_eq!(clear(&r.0, Kind::Temp, now, 2), Swept::default());
+        assert_eq!(clear(&r.0, Kind::Browser, now, 2, &Meter::default()), Swept { freed: 4, busy: 0 });
+        assert_eq!(clear(&r.0, Kind::Temp, now, 2, &Meter::default()), Swept::default());
         assert!(theirs.iter().all(|p| p.exists()) && !caches.iter().any(|p| p.exists()));
         // 지우다 말고 꺼져서 남은 것도 오래되면 지운다
         assert_eq!(r.sweep(8), (2, 0));
@@ -664,7 +805,7 @@ mod tests {
         let cache = r.0.join(r"Google\Chrome\User Data\Default\Cache\in\x");
         fs::create_dir_all(cache.parent().unwrap()).unwrap();
         fs::write(&cache, "12").unwrap();
-        let clear = || clear(&r.0, Kind::Browser, SystemTime::now(), 1);
+        let clear = || clear(&r.0, Kind::Browser, SystemTime::now(), 1, &Meter::default());
         let held = fs::File::open(&cache).unwrap();
         assert_eq!(clear(), Swept { freed: 0, busy: 1 });
         drop(held);
@@ -707,8 +848,8 @@ mod tests {
     #[ignore]
     fn 재_보기() {
         let t = std::time::Instant::now();
-        println!("{:?} {:?}", survey(false), t.elapsed());
+        println!("{:?} {:?}", survey(false, &Meter::default()), t.elapsed());
         let t = std::time::Instant::now();
-        println!("천천히 {:?} {:?}", survey(true), t.elapsed());
+        println!("천천히 {:?} {:?}", survey(true, &Meter::default()), t.elapsed());
     }
 }

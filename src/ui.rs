@@ -1,10 +1,11 @@
 //! 창과 트레이 메뉴. 상태(App)는 창 스레드에서만 만지고, 정리 작업만 다른 스레드에서 돈다.
 //! 창의 배치와 그리기는 `ui/view.rs`, 물과 거기에 뜬 캐릭터는 `ui/tank.rs`, 작은 위젯은 `ui/widget.rs` 에 있다.
-//! 화면은 저마다 파일이 하나씩이다: 홈 `home`, 로컬 서버 `servers`, 디스크 정리 `clean`, 앱 기록 `page`,
+//! 화면은 저마다 파일이 하나씩이다: 홈 `home`, 로컬 서버 `servers`, 디스크 정리 `clean`(물길은 `lane`), 앱 기록 `page`,
 //! 설정 `options`, 위젯 꾸미기 `looks`. 화면을 고르는 탭은 `tabs`.
 
 mod clean;
 mod home;
+mod lane;
 mod looks;
 mod options;
 mod page;
@@ -185,9 +186,10 @@ enum News {
     /// 부스트한 결과와, 알아서 한 것인지
     Boosted(Outcome, bool),
     Found(Option<Found>),
-    /// 비울 수 있는 용량과, 화면을 보면서 기다린 것인지
-    Weighed(Survey, bool),
-    Swept(Vec<(Kind, Swept)>, Survey),
+    /// 비울 수 있는 용량과, 몇 번째로 잰 것인지
+    Weighed(Survey, u32),
+    /// 정리한 결과와, 알아서 조용히 한 것인지
+    Swept(Vec<(Kind, Swept)>, bool),
     Picture(Taken),
     Servers(Box<Finder>, Seen),
     Eaters(Box<Eaters>, Vec<(String, u64)>),
@@ -615,8 +617,8 @@ impl App {
                 self.switch_if_idle();
             }
             News::Found(r) => self.found(r),
-            News::Weighed(survey, waited) => self.weighed(survey, waited),
-            News::Swept(done, survey) => self.swept(done, survey),
+            News::Weighed(survey, round) => self.weighed(survey, round),
+            News::Swept(done, quiet) => self.swept(done, quiet),
             News::Picture(p) => self.took(p),
             News::Servers(finder, seen) => self.saw_servers(*finder, seen),
             News::Stuck(after, top) => {
@@ -717,6 +719,7 @@ impl App {
         self.widget.water.settle(level);
         self.widget.actor.settle();
         self.actor.settle();
+        self.clean.rest();
         self.halt();
     }
 
@@ -767,6 +770,7 @@ impl App {
         let mut sooner = |wait: Option<u32>| next = [next, wait].into_iter().flatten().min();
         if self.open() {
             sooner(self.stir_window(dt, sliding));
+            sooner(self.swim(dt));
         }
         if self.widget.shown {
             let wait = self.stir_widget(dt);
