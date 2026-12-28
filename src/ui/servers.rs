@@ -127,11 +127,13 @@ impl App {
 
     /// 서버 화면을 처음 상태로 돌리고 둘러보기 시작한다. 끄던 것은 끝까지 기다린다.
     pub fn open_servers(&mut self) {
+        let chosen = self.chosen();
         let s = &mut self.servers;
         (s.leaf, s.sure, s.said, s.looked_at) = (0, None, None, 0);
         if let Some(seen) = &mut s.seen {
             seen.servers.sort_by_key(|s| Reverse(s.memory));
         }
+        self.follow(chosen);
         self.look_for_servers();
     }
 
@@ -155,10 +157,7 @@ impl App {
 
     pub fn saw_servers(&mut self, finder: Finder, mut seen: Seen) {
         // 쓰는 메모리는 계속 바뀐다. 누르려는 줄이 뒤바뀌지 않게, 창에 손을 대고 있는 동안에는 보이던 차례를 지킨다.
-        let chosen = match self.focus {
-            Some(Ctl::Visit(i) | Ctl::Halt(i)) => self.servers.at(i).cloned(),
-            _ => None,
-        };
+        let chosen = self.chosen();
         let keyed = self.ring && chosen.is_some();
         let s = &mut self.servers;
         s.finder = Some(finder);
@@ -181,17 +180,24 @@ impl App {
         if s.sure.as_ref().is_some_and(gone) {
             s.sure = None;
         }
-        if let Some(chosen) = chosen {
-            self.follow(&chosen);
-        }
+        self.follow(chosen);
         self.refocus();
         self.redraw();
     }
 
+    /// 초점이 있는 줄의 서버
+    fn chosen(&self) -> Option<Server> {
+        match self.focus {
+            Some(Ctl::Visit(i) | Ctl::Halt(i)) => self.servers.at(i).cloned(),
+            _ => None,
+        }
+    }
+
     /// 차례가 바뀌어도 초점은 고른 서버를 따라간다. 고른 서버가 안 보이면 엉뚱한 서버를 열지 않게 초점을 거둔다.
     /// 키보드로 하나씩 끄는 중이면 그 자리에 남는다. 「끄기」는 다시 묻기 때문에 괜찮다.
-    fn follow(&mut self, chosen: &Server) {
-        let row = (0..SHOWN).find(|&i| self.servers.at(i).is_some_and(|s| s.same(chosen)));
+    fn follow(&mut self, chosen: Option<Server>) {
+        let Some(chosen) = chosen else { return };
+        let row = (0..SHOWN).find(|&i| self.servers.at(i).is_some_and(|s| s.same(&chosen)));
         self.focus = match (self.focus, row) {
             (Some(Ctl::Visit(_)), Some(i)) => Some(Ctl::Visit(i)),
             (Some(Ctl::Halt(_)), Some(i)) => Some(Ctl::Halt(i)),
