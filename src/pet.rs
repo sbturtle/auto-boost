@@ -211,6 +211,15 @@ pub fn draw(g: &Gfx, look: Look, at: (f32, f32), lean: f32, (w, h): (f32, f32), 
     show(g, look, (at.0 + pose.x * w, at.1 + pose.y * h), lean + pose.tilt.to_radians(), (w, h), pose);
 }
 
+/// 「내 그림」이 다 들어가야 하는 자리
+const OWN_ROOM: (f32, f32) = (34.0, 27.0);
+
+/// 「내 그림」의 아래쪽이 물에 잠기는 깊이. 가로로 긴 그림은 높이가 낮아서, 똑같이 담그면 물에 가려 보이지 않는다.
+fn sink(own: &Picture) -> f32 {
+    let tall = OWN_ROOM.1.min(OWN_ROOM.0 * own.h as f32 / own.w as f32);
+    6.5 * tall / OWN_ROOM.1 - 1.5
+}
+
 /// 가만히 있는 모습을 그린다. 화면에서 말을 거는 캐릭터에 쓴다.
 pub fn draw_still(g: &Gfx, look: Look, at: (f32, f32), size: (f32, f32), awake: bool) {
     draw(g, look, at, 0.0, size, &Pose::rest(look.pet, awake));
@@ -254,7 +263,7 @@ fn show(g: &Gfx, look: Look, at: (f32, f32), turn: f32, (w, h): (f32, f32), pose
             }
         }
         if let (Pet::Own, Some(own)) = (look.pet, look.own) {
-            g.picture(own, (0.0, 5.0), (34.0, 27.0));
+            g.picture(own, (0.0, sink(own)), OWN_ROOM);
         }
     });
 }

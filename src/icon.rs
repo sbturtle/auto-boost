@@ -1,5 +1,7 @@
-//! 트레이와 작업 표시줄 아이콘의 그림. 고른 캐릭터가 메모리만큼 찬 물에 떠 있다.
-//! 기준을 넘으면 물이 주황색이 되고, 꺼 두면 물은 회색이 되고 캐릭터는 잔다. 캐릭터가 없으면 번개를 그린다.
+//! 트레이와 작업 표시줄 아이콘의 그림. 고른 캐릭터가 물에 떠 있다. 캐릭터가 없으면 번개를 그린다.
+//!
+//! 트레이에서는 메모리만큼 물이 찬다. 기준을 넘으면 물이 주황색이 되고, 꺼 두면 물은 회색이 되고 캐릭터는 잔다.
+//! 작업 표시줄의 창 아이콘과, 물 높이를 보이지 않기로 한 트레이 아이콘은 물 높이가 그대로다(`CALM`).
 //!
 //! 트레이 아이콘은 메모리가 바뀔 때마다 다시 그린다. 그때마다 할 일을 줄이려고 캐릭터는 고를 때 한 번만 그려 둔다.
 
@@ -213,6 +215,24 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!((all.len(), kinds), (18, 18));
+    }
+
+    #[test]
+    fn 내_그림은_아주_길쭉해도_보인다() {
+        let g = Gfx::new().unwrap();
+        for (w, h) in [(256, 16), (256, 64), (64, 64), (16, 256)] {
+            let file = [&(w as u32).to_le_bytes()[..], &(h as u32).to_le_bytes(), &[200, 0, 200, 255].repeat(w * h)];
+            let own = Picture::parse(&file.concat());
+            for (size, calm) in [(16, false), (16, true), (32, true)] {
+                let who = Swimmer::new(&g, Look { pet: Pet::Own, tint: None, own: own.as_ref() }, size, calm).unwrap();
+                for percent in [0, 42, 100] {
+                    let pixels = paint(size, true, Level { percent, over: false }, Some(&who));
+                    // 그림의 색은 초록이 가장 적다. 하늘과 물은 빨강이 가장 적다.
+                    let seen = pixels.as_chunks::<4>().0.iter().filter(|[_, g, r, _]| r > g).count();
+                    assert!(seen >= size / 4, "{w}x{h} {size} {percent}% {seen}");
+                }
+            }
+        }
     }
 
     #[test]

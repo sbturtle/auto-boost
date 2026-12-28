@@ -11,16 +11,23 @@ use windows::Win32::UI::Shell::*;
 /// 켜졌는지와 물 높이, 마우스를 올리면 나오는 글
 type Face = (bool, Option<Level>, String);
 
+/// 아이콘의 한 변(픽셀). 작업 표시줄과 창이 있는 화면의 배율이 다를 수 있다.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Sizes {
+    /// 창 아이콘의 큰 것과 작은 것
+    pub window: (i32, i32),
+    pub tray: i32,
+}
+
 pub struct Tray {
     hwnd: HWND,
     message: u32,
-    /// 작업 표시줄의 창 아이콘과 트레이 아이콘의 크기
-    sizes: (i32, i32),
+    pub sizes: Sizes,
     /// 물에 띄울 캐릭터. 없으면 번개를 그린다.
     swimmer: Option<Swimmer>,
-    /// 작업 표시줄의 창 아이콘
-    window: win::Icon,
-    /// 꺼졌을 때와 켜졌을 때의 그림. 물 높이를 보이지 않을 때 쓴다.
+    /// 작업 표시줄의 창 아이콘. 큰 것과 작은 것이다.
+    window: [win::Icon; 2],
+    /// 꺼졌을 때와 켜졌을 때의 그림. 물 높이를 보이지 않을 때와 알림에 쓴다.
     still: [win::Icon; 2],
     /// 물 높이에 맞춰 그린 그림
     drawn: Option<win::Icon>,
@@ -29,29 +36,28 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new(hwnd: HWND, message: u32, dpi: u32) -> Self {
-        let sizes = win::icon_sizes(dpi);
-        let still = [win::icon(2, sizes.1), win::icon(1, sizes.1)];
-        let window = win::icon(1, sizes.0);
+    pub fn new(hwnd: HWND, message: u32, sizes: Sizes) -> Self {
+        let window = [sizes.window.0, sizes.window.1].map(|size| win::icon(1, size));
+        let still = [2, 1].map(|id| win::icon(id, sizes.tray));
         Tray { hwnd, message, sizes, swimmer: None, window, still, drawn: None, added: false, shown: None }
     }
 
-    /// 아이콘의 캐릭터를 바꾼다. 캐릭터가 없거나 그리지 못하면 실행 파일에 든 그림을 쓴다. 트레이에는 다음 `show` 때 나온다.
-    pub fn wear(&mut self, look: Option<(&Gfx, Look)>) {
+    /// 아이콘의 크기와 캐릭터를 바꾼다. 캐릭터가 없으면 트레이에는 번개를, 창에는 실행 파일의 아이콘을 쓴다.
+    /// 트레이에는 다음 `show` 때 나온다.
+    pub fn wear(&mut self, sizes: Sizes, look: Option<(&Gfx, Look)>) {
         let swimmer = |size: i32, calm| look.and_then(|(g, look)| Swimmer::new(g, look, size as usize, calm));
-        let still = |who: &Option<Swimmer>, size: i32, on: bool| {
-            let pixels = who.as_ref().map(|s| icon::paint(size as usize, on, CALM, Some(s)));
-            let drawn = pixels.and_then(|p| win::Icon::new(size, &p));
+        let draw = |size: i32, on: bool, who: Option<&Swimmer>| {
+            let drawn = win::Icon::new(size, &icon::paint(size as usize, on, CALM, who));
             drawn.unwrap_or_else(|| win::icon(if on { 1 } else { 2 }, size))
         };
-        let (large, small) = self.sizes;
-        let window = still(&swimmer(large, true), large, true);
-        let calm = swimmer(small, true);
-        let still = [false, true].map(|on| still(&calm, small, on));
-        win::wear(self.hwnd, &window, &still[1]);
+        let window = [sizes.window.0, sizes.window.1]
+            .map(|size| swimmer(size, true).map_or_else(|| win::icon(1, size), |s| draw(size, true, Some(&s))));
+        let calm = swimmer(sizes.tray, true);
+        let still = [false, true].map(|on| draw(sizes.tray, on, calm.as_ref()));
+        win::wear(self.hwnd, &window);
         // 창에 새 아이콘을 건 뒤에 예전 것을 버린다
-        (self.window, self.still, self.swimmer) = (window, still, swimmer(small, false));
-        self.shown = None;
+        (self.window, self.still, self.swimmer) = (window, still, swimmer(sizes.tray, false));
+        (self.sizes, self.shown) = (sizes, None);
     }
 
     /// 바뀐 것이 있을 때만 갱신한다. 등록에 실패하면 false(작업 표시줄이 아직 준비되지 않은 경우).
@@ -65,7 +71,7 @@ impl Tray {
         let old = std::mem::replace(
             &mut self.drawn,
             level.and_then(|l| {
-                let size = self.sizes.1;
+                let size = self.sizes.tray;
                 win::Icon::new(size, &icon::paint(size as usize, on, l, self.swimmer.as_ref()))
             }),
         );

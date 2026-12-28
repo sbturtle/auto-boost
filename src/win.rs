@@ -138,7 +138,7 @@ pub fn icon(id: u16, size: i32) -> Icon {
 }
 
 /// 작업 표시줄과 창 전환 화면에 나올 아이콘(큰 것, 작은 것)을 바꾼다. 건 아이콘은 다음에 바꿀 때까지 버리면 안 된다.
-pub fn wear(hwnd: HWND, big: &Icon, small: &Icon) {
+pub fn wear(hwnd: HWND, [big, small]: &[Icon; 2]) {
     for (which, icon) in [(ICON_BIG, big), (ICON_SMALL, small)] {
         unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 .0 as isize))) };
     }
@@ -526,7 +526,7 @@ pub fn tray(what: NOTIFY_ICON_MESSAGE, icon: &NOTIFYICONDATAW) -> bool {
     unsafe { Shell_NotifyIconW(what, icon) }.as_bool()
 }
 
-/// 큰 아이콘과 작은 아이콘의 한 변. 트레이에는 작은 것을 쓴다.
+/// 이 배율에서 쓰는 큰 아이콘과 작은 아이콘의 한 변. 트레이에는 작은 것을 쓴다.
 pub fn icon_sizes(dpi: u32) -> (i32, i32) {
     unsafe { (GetSystemMetricsForDpi(SM_CXICON, dpi), GetSystemMetricsForDpi(SM_CXSMICON, dpi)) }
 }

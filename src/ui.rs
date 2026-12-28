@@ -28,7 +28,7 @@ use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
 use crate::servers::{Finder, Seen, Server, Stopped};
 use crate::settings::{Settings, WIDGET_SIZE};
 use crate::sys::{self, Cpu, Memory};
-use crate::tray::Tray;
+use crate::tray::{Sizes, Tray};
 use crate::update::{self, Found, Version};
 use crate::win::{self, Cursor, Message};
 use clean::Clean;
@@ -339,7 +339,7 @@ impl App {
             update: Update::Unknown,
             asking: false,
             skip: None,
-            tray: Tray::new(hwnd, WM_APP_TRAY, dpi),
+            tray: Tray::new(hwnd, WM_APP_TRAY, icon_sizes(hwnd)),
             alarm: Alarm::default(),
             menu_open: false,
             gfx: None,
@@ -677,13 +677,20 @@ impl App {
         }
     }
 
+    /// 화면의 배율이 달라졌으면 아이콘을 그 크기로 다시 그린다
+    fn fit_icons(&mut self) {
+        if self.tray.sizes != icon_sizes(self.hwnd) {
+            self.change_icons();
+        }
+    }
+
     /// 트레이와 작업 표시줄의 아이콘을 고른 캐릭터로 바꾼다
     fn change_icons(&mut self) {
         let g = self.gfx.take().or_else(|| Gfx::new().ok());
         let (pet, own) = (self.s.pet, self.own.as_ref());
         // 그림이 없어졌으면 화면에서처럼 비오리가 대신한다
         let look = host(Look { pet, tint: self.s.tint, own });
-        self.tray.wear(g.as_ref().map(|g| (g, look)).filter(|_| pet != Pet::None));
+        self.tray.wear(icon_sizes(self.hwnd), g.as_ref().map(|g| (g, look)).filter(|_| pet != Pet::None));
         self.gfx = g;
         if !(self.open() || self.widget.shown) {
             // 창도 위젯도 없을 때는 그리기 도구를 들고 있지 않는다
@@ -1144,6 +1151,12 @@ fn dpi_of(hwnd: HWND) -> u32 {
     })
 }
 
+/// 지금 배율에 맞는 아이콘 크기. 트레이는 주 화면에 있다.
+fn icon_sizes(hwnd: HWND) -> Sizes {
+    let at = |m| win::icon_sizes(widget::dpi_at(m));
+    Sizes { window: at(win::monitor_of(hwnd)), tray: at(win::main_monitor()).1 }
+}
+
 /// 배율이 커서 창이 화면보다 길어지면 다 보이는 만큼만 키운다
 fn fit(dpi: u32, height: i32) -> u32 {
     dpi.min((height as f32 * 96.0 / H) as u32)
@@ -1171,7 +1184,10 @@ fn move_to(hwnd: HWND, m: HMONITOR, at: impl FnOnce((i32, i32), &RECT, i32) -> (
     let (w, h) = size(dpi);
     let (x, y) = at((w, h), &area, 12 * dpi as i32 / 96);
     win::place(hwnd, (x, y), Some((w, h)));
-    app(|a| a.placed = Some((x, y)));
+    app(|a| {
+        a.placed = Some((x, y));
+        a.fit_icons();
+    });
 }
 
 fn rect_of(hwnd: HWND) -> RECT {
@@ -1504,11 +1520,17 @@ fn window(m: &Message) -> Option<LRESULT> {
             let dpi = fit((w.0 & 0xFFFF) as u32, area.bottom - area.top);
             app(|a| a.dpi = dpi);
             win::place(hwnd, (r.left, r.top), Some(size(dpi)));
-            app(|a| a.redraw());
+            app(|a| {
+                a.fit_icons();
+                a.redraw();
+            });
             true
         }
         WM_DISPLAYCHANGE => {
-            app(|a| a.fit_widget());
+            app(|a| {
+                a.fit_widget();
+                a.fit_icons();
+            });
             false
         }
         WM_SETTINGCHANGE => {
@@ -1517,6 +1539,7 @@ fn window(m: &Message) -> Option<LRESULT> {
                 a.widget.stale();
                 a.animate();
                 a.fit_widget(); // 작업 표시줄을 옮겼을 때도 이 메시지가 온다
+                a.fit_icons();
             });
             match_theme(hwnd);
             false
