@@ -137,6 +137,13 @@ pub fn icon(id: u16, size: i32) -> Icon {
     Icon(icon.map(|h| HICON(h.0)).unwrap_or_default())
 }
 
+/// 작업 표시줄과 창 전환 화면에 나올 아이콘(큰 것, 작은 것)을 바꾼다. 건 아이콘은 다음에 바꿀 때까지 버리면 안 된다.
+pub fn wear(hwnd: HWND, big: &Icon, small: &Icon) {
+    for (which, icon) in [(ICON_BIG, big), (ICON_SMALL, small)] {
+        unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 .0 as isize))) };
+    }
+}
+
 /// 창 종류에 붙이는 아이콘은 프로그램이 끝날 때까지 쓴다
 fn lasting(id: u16, size: i32) -> HICON {
     std::mem::ManuallyDrop::new(icon(id, size)).0
@@ -519,8 +526,9 @@ pub fn tray(what: NOTIFY_ICON_MESSAGE, icon: &NOTIFYICONDATAW) -> bool {
     unsafe { Shell_NotifyIconW(what, icon) }.as_bool()
 }
 
-pub fn tray_icon_size(dpi: u32) -> i32 {
-    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }
+/// 큰 아이콘과 작은 아이콘의 한 변. 트레이에는 작은 것을 쓴다.
+pub fn icon_sizes(dpi: u32) -> (i32, i32) {
+    unsafe { (GetSystemMetricsForDpi(SM_CXICON, dpi), GetSystemMetricsForDpi(SM_CXSMICON, dpi)) }
 }
 
 /// 색 고르는 창을 띄운다. 창에서 더한 내 색은 `mine` 에 남는다.

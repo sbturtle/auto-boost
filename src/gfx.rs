@@ -303,6 +303,24 @@ impl Gfx {
         }
     }
 
+    /// 창 없이 그려서 픽셀(파랑, 초록, 빨강, 투명도)을 돌려준다. 색에는 투명도가 이미 곱해져 있다.
+    pub fn pixels(&self, size: (i32, i32), dpi: u32, draw: impl FnOnce(&Gfx) -> Result<()>) -> Result<Vec<u8>> {
+        let b = Buffer::new(size)?;
+        self.render(&b, RECT { left: 0, top: 0, right: size.0, bottom: size.1 }, dpi, |g| {
+            unsafe { g.target.Clear(None) };
+            draw(g)
+        })?;
+        let mut s = DIBSECTION::default();
+        unsafe {
+            let _ = GdiFlush();
+            GetObjectW(b.bmp.into(), size_of::<DIBSECTION>() as i32, Some(&mut s as *mut _ as _));
+            if s.dsBm.bmBits.is_null() {
+                return Err(windows::core::Error::empty());
+            }
+            Ok(std::slice::from_raw_parts(s.dsBm.bmBits as *const u8, (size.0 * size.1 * 4) as usize).to_vec())
+        }
+    }
+
     /// 바뀐 곳(`dirty`)만 메모리에 그린 뒤 한 번에 옮긴다. 깜박이지 않고, 물결만 움직일 때 일이 훨씬 줄어든다.
     pub fn paint(
         &self,
@@ -621,23 +639,6 @@ fn ready(slot: &mut Option<Buffer>, size: (i32, i32)) -> Result<&Buffer> {
         *slot = Some(Buffer::new(size)?);
     }
     slot.as_ref().ok_or_else(windows::core::Error::empty)
-}
-
-/// 창 없이 그려서 픽셀(파랑, 초록, 빨강, 투명도)을 돌려준다
-#[cfg(test)]
-pub fn sketch(size: (i32, i32), dpi: u32, draw: impl FnOnce(&Gfx) -> Result<()>) -> Vec<u8> {
-    let (g, b) = (Gfx::new().unwrap(), Buffer::new(size).unwrap());
-    g.render(&b, RECT { left: 0, top: 0, right: size.0, bottom: size.1 }, dpi, |g| {
-        unsafe { g.target.Clear(None) };
-        draw(g)
-    })
-    .unwrap();
-    let mut s = DIBSECTION::default();
-    unsafe {
-        let _ = GdiFlush();
-        GetObjectW(b.bmp.into(), size_of::<DIBSECTION>() as i32, Some(&mut s as *mut _ as _));
-        std::slice::from_raw_parts(s.dsBm.bmBits as *const u8, (size.0 * size.1 * 4) as usize).to_vec()
-    }
 }
 
 #[cfg(test)]

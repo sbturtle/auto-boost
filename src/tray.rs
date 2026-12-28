@@ -1,16 +1,12 @@
-//! 작업 표시줄 오른쪽 아래(트레이) 아이콘과, 거기서 띄우는 알림.
-//! 아이콘에 지금 메모리만큼 물이 찬다. 기준을 넘으면 주황색, 꺼져 있으면 회색이다.
+//! 작업 표시줄 오른쪽 아래(트레이) 아이콘과, 거기서 띄우는 알림. 작업 표시줄의 창 아이콘도 여기서 바꾼다.
+//! 셋 다 고른 캐릭터를 따라가고, 트레이 아이콘에는 지금 메모리만큼 물이 찬다. 그림은 `icon.rs` 가 그린다.
 
+use crate::gfx::Gfx;
+use crate::icon::{self, Level, Swimmer, CALM};
+use crate::pet::Look;
 use crate::{hooks, win};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::*;
-
-/// 아이콘에 담을 물. 메모리 사용률(%)과, 기준을 넘었는지.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Level {
-    pub percent: u8,
-    pub over: bool,
-}
 
 /// 켜졌는지와 물 높이, 마우스를 올리면 나오는 글
 type Face = (bool, Option<Level>, String);
@@ -18,7 +14,12 @@ type Face = (bool, Option<Level>, String);
 pub struct Tray {
     hwnd: HWND,
     message: u32,
-    size: i32,
+    /// 작업 표시줄의 창 아이콘과 트레이 아이콘의 크기
+    sizes: (i32, i32),
+    /// 물에 띄울 캐릭터. 없으면 번개를 그린다.
+    swimmer: Option<Swimmer>,
+    /// 작업 표시줄의 창 아이콘
+    window: win::Icon,
     /// 꺼졌을 때와 켜졌을 때의 그림. 물 높이를 보이지 않을 때 쓴다.
     still: [win::Icon; 2],
     /// 물 높이에 맞춰 그린 그림
@@ -29,9 +30,28 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(hwnd: HWND, message: u32, dpi: u32) -> Self {
-        let size = win::tray_icon_size(dpi);
-        let still = [win::icon(2, size), win::icon(1, size)];
-        Tray { hwnd, message, size, still, drawn: None, added: false, shown: None }
+        let sizes = win::icon_sizes(dpi);
+        let still = [win::icon(2, sizes.1), win::icon(1, sizes.1)];
+        let window = win::icon(1, sizes.0);
+        Tray { hwnd, message, sizes, swimmer: None, window, still, drawn: None, added: false, shown: None }
+    }
+
+    /// 아이콘의 캐릭터를 바꾼다. 캐릭터가 없거나 그리지 못하면 실행 파일에 든 그림을 쓴다. 트레이에는 다음 `show` 때 나온다.
+    pub fn wear(&mut self, look: Option<(&Gfx, Look)>) {
+        let swimmer = |size: i32, calm| look.and_then(|(g, look)| Swimmer::new(g, look, size as usize, calm));
+        let still = |who: &Option<Swimmer>, size: i32, on: bool| {
+            let pixels = who.as_ref().map(|s| icon::paint(size as usize, on, CALM, Some(s)));
+            let drawn = pixels.and_then(|p| win::Icon::new(size, &p));
+            drawn.unwrap_or_else(|| win::icon(if on { 1 } else { 2 }, size))
+        };
+        let (large, small) = self.sizes;
+        let window = still(&swimmer(large, true), large, true);
+        let calm = swimmer(small, true);
+        let still = [false, true].map(|on| still(&calm, small, on));
+        win::wear(self.hwnd, &window, &still[1]);
+        // 창에 새 아이콘을 건 뒤에 예전 것을 버린다
+        (self.window, self.still, self.swimmer) = (window, still, swimmer(small, false));
+        self.shown = None;
     }
 
     /// 바뀐 것이 있을 때만 갱신한다. 등록에 실패하면 false(작업 표시줄이 아직 준비되지 않은 경우).
@@ -44,7 +64,10 @@ impl Tray {
         // 새 그림을 내건 뒤에 예전 그림을 버린다
         let old = std::mem::replace(
             &mut self.drawn,
-            level.and_then(|l| win::Icon::new(self.size, &paint(self.size as usize, on, l))),
+            level.and_then(|l| {
+                let size = self.sizes.1;
+                win::Icon::new(size, &icon::paint(size as usize, on, l, self.swimmer.as_ref()))
+            }),
         );
         let done = self.hang(on);
         drop(old);
@@ -59,7 +82,7 @@ impl Tray {
         if let Some((_, level, tip)) = &self.shown {
             copy(&mut d.szTip, tip);
             if hooks::many() {
-                hooks::tray(&format!("{on} {level:?} {}", self.drawn.is_some()));
+                hooks::tray(&format!("{on} {level:?} {}", self.drawn.is_some()), d.hIcon.0 as usize);
                 return true;
             }
         }
@@ -114,78 +137,9 @@ fn copy(to: &mut [u16], text: &str) {
     }
 }
 
-// ---------------------------------------------------------------- 물 높이 그림
-
-type Rgb = [f32; 3];
-/// 가로세로 64칸에 그리는 번개
-const BOLT: [(f32, f32); 6] = [(35.7, 9.0), (16.4, 35.2), (30.2, 35.2), (27.4, 55.0), (47.6, 27.4), (33.8, 27.4)];
-
-/// 가로세로 64칸을 기준으로 그 자리의 색. 둥근 모서리 밖이면 없다.
-fn color(x: f32, y: f32, on: bool, level: Level) -> Option<Rgb> {
-    const ROUND: f32 = 15.0;
-    let out = |v: f32| (ROUND - v).max(v - (64.0 - ROUND)).max(0.0);
-    if out(x).hypot(out(y)) > ROUND {
-        return None;
-    }
-    // 점에서 옆으로 그은 선이 변을 홀수 번 지나면 도형 안이다
-    let edges = (0..BOLT.len()).map(|i| (BOLT[i], BOLT[(i + 1) % BOLT.len()]));
-    let crosses =
-        |&(a, b): &((f32, f32), (f32, f32))| (a.1 > y) != (b.1 > y) && x < (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0;
-    if edges.filter(crosses).count() % 2 == 1 {
-        return Some([255.0; 3]);
-    }
-    let (sky, top, low): (Rgb, Rgb, Rgb) = match (on, level.over) {
-        (false, _) => ([184.0, 192.0, 203.0], [142.0, 154.0, 169.0], [95.0, 107.0, 120.0]),
-        (_, true) => ([255.0, 184.0, 152.0], [232.0, 98.0, 44.0], [207.0, 67.0, 19.0]),
-        _ => ([137.0, 190.0, 255.0], [63.0, 140.0, 250.0], [21.0, 82.0, 207.0]),
-    };
-    let surface = 64.0 - 0.6 * level.percent as f32 - 2.5 * ((x - 3.0) / 10.5).sin();
-    if y < surface {
-        return Some(sky);
-    }
-    let t = y / 64.0;
-    Some([0, 1, 2].map(|i| top[i] + (low[i] - top[i]) * t))
-}
-
-/// 한 변이 `size` 픽셀인 그림(파랑, 초록, 빨강, 투명도). 점마다 열여섯 곳의 색을 섞어 가장자리를 부드럽게 한다.
-pub fn paint(size: usize, on: bool, level: Level) -> Vec<u8> {
-    const FINE: usize = 4;
-    let at = |pixel: usize, part: usize| (pixel as f32 + (part as f32 + 0.5) / FINE as f32) * 64.0 / size as f32;
-    let mut pixels = Vec::with_capacity(size * size * 4);
-    for (row, column) in (0..size).flat_map(|row| (0..size).map(move |column| (row, column))) {
-        let parts = (0..FINE * FINE).filter_map(|i| color(at(column, i % FINE), at(row, i / FINE), on, level));
-        let (sum, count) = parts.fold(([0.0; 3], 0), |(sum, n), c| ([0, 1, 2].map(|i| sum[i] + c[i]), n + 1));
-        let mean = |i: usize| (sum[i] / count.max(1) as f32).round() as u8;
-        pixels.extend([mean(2), mean(1), mean(0), (count * 255 / (FINE * FINE)) as u8]);
-    }
-    pixels
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn 메모리만큼_물이_찬다() {
-        let blue = |percent| {
-            let pixels = paint(32, true, Level { percent, over: false });
-            assert_eq!(pixels.len(), 32 * 32 * 4);
-            assert_eq!((pixels[3], pixels[(16 * 32 + 1) * 4 + 3]), (0, 255), "모서리는 비고 안쪽은 찬다");
-            // 번개가 지나지 않는 왼쪽 가장자리를 위에서부터 센다
-            (0..32).filter(|y| pixels[(y * 32 + 2) * 4 + 2] < 100).count()
-        };
-        let heights = [10, 30, 50, 70, 90].map(blue);
-        assert!(heights.windows(2).all(|h| h[1] >= h[0] + 5), "{heights:?}");
-    }
-
-    #[test]
-    fn 켜졌는지와_넘었는지가_색으로_보인다() {
-        let look = |on, over| paint(16, on, Level { percent: 80, over })[(14 * 16 + 8) * 4..][..3].to_vec();
-        let all = [look(true, false), look(true, true), look(false, true)];
-        assert!(all[0][0] > all[0][2] && all[1][2] > all[1][0], "{all:?}");
-        assert!(all[2].iter().max().unwrap() - all[2].iter().min().unwrap() < 40, "{all:?}");
-        assert_eq!(look(false, false), look(false, true));
-    }
 
     #[test]
     fn 긴_글은_끝을_남기고_자른다() {
@@ -193,20 +147,5 @@ mod tests {
         to[4] = 0;
         copy(&mut to, "가나다라마바");
         assert_eq!(String::from_utf16_lossy(&to), "가나다라\0");
-    }
-
-    /// 그림을 크기별로 늘어놓아 눈으로 볼 때 쓴다: TRAY_SHOTS=폴더 cargo test --lib 트레이_그림 -- --ignored
-    #[test]
-    #[ignore]
-    fn 트레이_그림을_남긴다() {
-        let to = std::path::PathBuf::from(std::env::var("TRAY_SHOTS").unwrap());
-        for size in [16, 20, 24, 32, 48] {
-            for (i, percent) in [5, 30, 45, 62, 86, 100].into_iter().enumerate() {
-                for (k, on) in [true, false].into_iter().enumerate() {
-                    let pixels = paint(size, on, Level { percent, over: percent > 75 });
-                    std::fs::write(to.join(format!("{size}-{i}-{k}.bgra")), pixels).unwrap();
-                }
-            }
-        }
     }
 }

@@ -20,19 +20,20 @@ use crate::boost::{self, Method, Outcome};
 use crate::clean::{Kind, Survey, Swept};
 use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
-use crate::pet::{Actor, Pet};
+use crate::icon::Level;
+use crate::pet::{Actor, Look, Pet};
 use crate::picture::{Picture, Taken};
 use crate::record::{self, By, Recorder};
 use crate::rules::{Field, Verdict, Watch, MINUTE, SETTLE};
 use crate::servers::{Finder, Seen, Server, Stopped};
 use crate::settings::{Settings, WIDGET_SIZE};
 use crate::sys::{self, Cpu, Memory};
-use crate::tray::{Level, Tray};
+use crate::tray::Tray;
 use crate::update::{self, Found, Version};
 use crate::win::{self, Cursor, Message};
 use clean::Clean;
 use home::Home;
-use looks::TINT_COUNT;
+use looks::{host, TINT_COUNT};
 use page::Page;
 use servers::Servers;
 use std::cell::RefCell;
@@ -372,8 +373,8 @@ impl App {
         a.actor.wear(a.s.pet);
         a.rest();
         a.arm();
-        a.refresh_tray();
         a.show_widget();
+        a.change_icons();
         a.pulse();
         // 켜자마자 바쁜 때는 피한다
         a.timer(UPDATE, MINUTE as u32);
@@ -674,6 +675,22 @@ impl App {
         } else {
             self.timer(TRAY, 2_000);
         }
+    }
+
+    /// 트레이와 작업 표시줄의 아이콘을 고른 캐릭터로 바꾼다
+    fn change_icons(&mut self) {
+        let g = self.gfx.take().or_else(|| Gfx::new().ok());
+        let (pet, own) = (self.s.pet, self.own.as_ref());
+        // 그림이 없어졌으면 화면에서처럼 비오리가 대신한다
+        let look = host(Look { pet, tint: self.s.tint, own });
+        self.tray.wear(g.as_ref().map(|g| (g, look)).filter(|_| pet != Pet::None));
+        self.gfx = g;
+        if !(self.open() || self.widget.shown) {
+            // 창도 위젯도 없을 때는 그리기 도구를 들고 있지 않는다
+            self.gfx = None;
+            boost::trim_self();
+        }
+        self.refresh_tray();
     }
 
     // --- 움직임 ---

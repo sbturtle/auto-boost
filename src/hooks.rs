@@ -180,8 +180,8 @@ mod on {
         let _ = fs::write(d.join("areas"), lines.join("\n"));
     }
     /// 시험할 때는 사용자의 트레이에 아이콘을 더하지 않고, 무엇을 보일지만 적어 둔다
-    pub fn tray(what: &str) {
-        let _ = dir().map(|d| fs::write(d.join("tray"), what));
+    pub fn tray(what: &str, icon: usize) {
+        let _ = dir().map(|d| (fs::write(d.join("tray-icon"), icon.to_string()), fs::write(d.join("tray"), what)));
     }
     pub fn log(what: &str) {
         let Some(d) = dir() else { return };
@@ -277,7 +277,7 @@ mod on {
     }
     pub fn picture(_: &str, _: Option<&Buffer>) {}
     pub fn areas(_: impl FnOnce() -> Vec<(String, crate::gfx::Rect)>) {}
-    pub fn tray(_: &str) {}
+    pub fn tray(_: &str, _: usize) {}
     pub fn log(_: &str) {}
 }
 
