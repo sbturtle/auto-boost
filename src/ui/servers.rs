@@ -188,13 +188,15 @@ impl App {
         self.redraw();
     }
 
-    /// 차례가 바뀌어도 초점은 고른 서버를 따라간다. 엉뚱한 서버를 열지 않게, 마우스로 고른 서버가 안 보이면 초점을 거둔다.
+    /// 차례가 바뀌어도 초점은 고른 서버를 따라간다. 고른 서버가 안 보이면 엉뚱한 서버를 열지 않게 초점을 거둔다.
+    /// 키보드로 하나씩 끄는 중이면 그 자리에 남는다. 「끄기」는 다시 묻기 때문에 괜찮다.
     fn follow(&mut self, chosen: &Server) {
         let row = (0..SHOWN).find(|&i| self.servers.at(i).is_some_and(|s| s.same(chosen)));
         self.focus = match (self.focus, row) {
             (Some(Ctl::Visit(_)), Some(i)) => Some(Ctl::Visit(i)),
             (Some(Ctl::Halt(_)), Some(i)) => Some(Ctl::Halt(i)),
-            (focus, _) => focus.filter(|_| self.ring),
+            (Some(Ctl::Halt(i)), None) if self.ring => Some(Ctl::Halt(i)),
+            _ => self.ring.then_some(Ctl::Tab(Sheet::Servers)),
         };
     }
 

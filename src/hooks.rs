@@ -93,10 +93,11 @@ mod on {
         for (i, line) in text.lines().enumerate() {
             let [ports, name, kind, by, minutes, memory] = line.split('|').collect::<Vec<_>>()[..] else { continue };
             let ports: Vec<u16> = ports.split(',').filter_map(|n| n.parse().ok()).collect();
+            let Some(first) = ports.first() else { continue };
             servers.push(Server {
                 pid: i as u32,
                 born: 0,
-                link: (!kind.is_empty()).then(|| format!("http://localhost:{}", ports[0])),
+                link: (!kind.is_empty()).then(|| format!("http://localhost:{first}")),
                 ports,
                 name: name.into(),
                 kind: (!kind.is_empty()).then(|| &*kind.to_string().leak()),
