@@ -55,14 +55,19 @@ impl Lane {
     }
 
     /// 헤엄쳐 갈 곳. 큰 묶음을 통째로 지우는 동안에는 한참 소식이 없어서 그때까지의 빠르기로 어림한다.
-    /// 그 묶음을 다 지운 만큼까지는 가지 않고, 어림이 바뀌어도 되돌아가지 않는다.
+    /// 어림보다 오래 걸리면 점점 천천히 가서 멈춰 보이지 않고, 그 묶음을 다 지운 만큼까지는 가지 않는다.
+    /// 어림이 바뀌어도 되돌아가지 않는다.
     fn goal(&mut self, Gone { now, done, aim }: Gone) -> f32 {
         if done > self.heard.0 {
             self.heard = (done, now);
         }
         let (heard, at) = self.heard;
+        let room = (aim - heard).max(0.0);
+        let (brisk, slow) = (room * 0.6, room * 0.36);
         let more = heard / at.max(0.1) * (now - at);
-        (heard + more.min((aim - heard).max(0.0) * 0.9)).max(self.x)
+        let over = more - brisk;
+        let more = if over > 0.0 { brisk + slow * over / (over + slow) } else { more };
+        (heard + more).max(self.x)
     }
 
     /// `dt` 초만큼 움직인다. 어디까지 했는지 모르면 `gone` 이 없다.
@@ -210,9 +215,12 @@ mod tests {
                 }
                 l.x
             };
-            let (two, three, long) = (at(0.0, 2.0), at(2.0, 3.0), at(3.0, 60.0));
+            let (two, three, six) = (at(0.0, 2.0), at(2.0, 3.0), at(3.0, 6.0));
             assert!(two <= 0.41 && three > two + 0.1 && three < 0.61, "{still} {two} {three}");
-            assert!((long - 0.76).abs() < 0.01, "{still} {long}");
+            // 어림한 2초의 두 배가 지나도 멈추지 않는다
+            let (seven, long) = (at(6.0, 7.0), at(7.0, 60.0));
+            assert!(seven > six + 0.005, "{still} {six} {seven}");
+            assert!((long - 0.78).abs() < 0.01, "{still} {long}");
         }
     }
 

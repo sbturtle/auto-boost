@@ -59,6 +59,8 @@ impl Kind {
 pub struct Survey {
     /// 아직 쓰는 것까지 합친 임시 파일 전체
     pub temp: u64,
+    /// 그 전체를 잰 곳이 우리가 정리하는 폴더인지. 사용자가 임시 폴더를 옮겼으면 다르다.
+    ours: bool,
     sizes: [u64; 4],
     /// 정리하는 데 드는 품
     costs: [u64; 4],
@@ -81,7 +83,7 @@ impl Survey {
         for (kind, swept) in done {
             let size = &mut self.sizes[*kind as usize];
             *size = size.saturating_sub(swept.freed);
-            if *kind == Kind::Temp {
+            if *kind == Kind::Temp && self.ours {
                 self.temp = self.temp.saturating_sub(swept.freed);
             }
         }
@@ -203,7 +205,7 @@ fn used(m: &Metadata) -> SystemTime {
 }
 
 /// 묶음 하나의 용량과 마지막으로 쓴 때. 다른 곳을 가리키는 바로 가기 폴더는 묶음으로 치지 않는다.
-/// 폴더를 하나 볼 때마다 거기 있던 파일의 수를 `seen` 에 알린다.
+/// 훑어본 파일의 수를 `seen` 에 조금씩 알린다.
 fn weigh(path: &Path, seen: &dyn Fn(u64)) -> Option<Unit> {
     let top = fs::symlink_metadata(path).ok().filter(|m| !m.is_symlink())?;
     let size = |m: &Metadata| if m.is_file() { m.len() } else { 0 };
@@ -211,7 +213,7 @@ fn weigh(path: &Path, seen: &dyn Fn(u64)) -> Option<Unit> {
     seen(unit.files);
     let mut left = if top.is_dir() { vec![path.to_path_buf()] } else { vec![] };
     while let Some(folder) = left.pop() {
-        let before = unit.files;
+        let mut told = unit.files;
         for e in entries(&folder) {
             let Ok(m) = e.metadata() else { continue };
             unit.size += size(&m);
@@ -221,8 +223,13 @@ fn weigh(path: &Path, seen: &dyn Fn(u64)) -> Option<Unit> {
             } else {
                 unit.files += 1;
             }
+            // 파일이 한 폴더에 몰려 있어도 멈춰 보이지 않게 한다
+            if unit.files - told >= 200 {
+                seen(unit.files - told);
+                told = unit.files;
+            }
         }
-        seen(unit.files - before);
+        seen(unit.files - told);
     }
     Some(unit)
 }
@@ -284,9 +291,9 @@ pub fn survey(quiet: bool, meter: &Meter) -> Survey {
     add(Kind::Browser, &weigh_all(&browser_units(&home), hands, meter));
     s.sizes[Kind::Bin as usize] = hooks::bin().unwrap_or_else(win::bin_size);
     let shown = fs::canonicalize(std::env::temp_dir()).unwrap_or_default();
-    let same = straight(&home, &temp) && fs::canonicalize(&temp).is_ok_and(|t| t == shown);
+    s.ours = straight(&home, &temp) && fs::canonicalize(&temp).is_ok_and(|t| t == shown);
     let all = || units.iter().map(|u| u.size).sum();
-    s.temp = if same { all() } else { weigh(&shown, &|files| meter.look(files)).map_or(0, |u| u.size) };
+    s.temp = if s.ours { all() } else { weigh(&shown, &|files| meter.look(files)).map_or(0, |u| u.size) };
     s
 }
 
@@ -472,6 +479,28 @@ mod tests {
     fn touch(p: &Path, days: u64) {
         let t = SystemTime::now() + Duration::from_secs(days * 86_400);
         OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn 비운_용량은_잰_곳에서만_뺀다() {
+        let done = [(Kind::Temp, Swept { freed: 300, busy: 0 })];
+        for (ours, left) in [(true, 700), (false, 1_000)] {
+            let mut s = Survey { temp: 1_000, ours, sizes: [300, 50, 0, 0], ..Default::default() };
+            s.less(&done);
+            assert_eq!((s.temp, s.of(Kind::Temp), s.of(Kind::Reports)), (left, 0, 50));
+        }
+    }
+
+    #[test]
+    fn 한_폴더에_몰린_파일도_훑는_동안_알린다() {
+        let room = Room::new("many");
+        for i in 0..450 {
+            room.put(&format!(r"many\{i}.tmp"), 1);
+        }
+        let told = std::cell::RefCell::new(vec![]);
+        let unit = weigh(&room.0.join(r"Temp\many"), &|files| told.borrow_mut().push(files)).unwrap();
+        assert_eq!((unit.files, unit.size), (450, 450));
+        assert_eq!(told.into_inner(), [0, 200, 200, 50]);
     }
 
     #[test]
