@@ -35,6 +35,16 @@ mod on {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    /// 정리할 것이 아주 많을 때처럼, `clog` 파일이 있는 동안 정리를 시작하지 못하고 기다린다
+    pub fn clog() {
+        while dir().is_some_and(|d| d.join("clog").exists()) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// 막 로그인해서 작업 표시줄이 준비되지 않은 것처럼, `trayless` 파일이 있는 동안 트레이에 아이콘을 두지 못한다
+    pub fn trayless() -> bool {
+        dir().is_some_and(|d| d.join("trayless").exists())
+    }
     /// 색을 고르는 창 대신 `tint` 파일에 적힌 색을 고른 것으로 본다
     pub fn tint() -> Option<u32> {
         u32::from_str_radix(fs::read_to_string(dir()?.join("tint")).ok()?.trim(), 16).ok()
@@ -209,6 +219,10 @@ mod on {
         None
     }
     pub fn heavy() {}
+    pub fn clog() {}
+    pub fn trayless() -> bool {
+        false
+    }
     pub fn tint() -> Option<u32> {
         None
     }

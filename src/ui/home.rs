@@ -99,7 +99,9 @@ impl App {
         let t = &self.theme;
         let head = rect(L, 285.0, 220.0, 24.0);
         let line = |s: &str, c| g.text(s, rect(L, 309.0, 224.0, 20.0), Font::Small, Align::Left, c);
-        let fresh = sys::awake_ms().saturating_sub(self.boosted_at) < FRESH;
+        let sweeping = self.clean.alongside();
+        // 임시 파일을 정리하는 동안에는 오래 걸려도 어디까지 했는지 보여 준다
+        let fresh = sweeping.is_some() || sys::awake_ms().saturating_sub(self.boosted_at) < FRESH;
         match &self.last {
             _ if self.boosting => {
                 g.text("부스트하는 중…", head, Font::Head, Align::Left, t.text);
@@ -113,7 +115,7 @@ impl App {
             }
             Some((_, o @ Outcome { error: None, .. })) if fresh => {
                 let big = rect(L, 282.0, 226.0, 28.0);
-                let (words, more) = result(freed(o, self.mem.total), self.clean.alongside(), self.clean.also);
+                let (words, more) = result(freed(o, self.mem.total), sweeping, self.clean.also);
                 g.text(&words, big, Font::Result, Align::Left, t.blue_text);
                 line(&format!("{:.1}% → {:.1}% · {more}", o.before, o.after), t.sub);
             }

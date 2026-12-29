@@ -120,8 +120,9 @@ impl Survey {
             let size = &mut self.sizes[*kind as usize];
             *size = size.saturating_sub(swept.freed);
             if *kind == Kind::Temp {
-                // 다른 기준으로는 얼마나 남았는지 알 수 없다. 다시 잴 때까지는 같은 만큼 줄었다고 본다.
-                self.temps.iter_mut().for_each(|t| t.0 = t.0.saturating_sub(swept.freed));
+                for (t, freed) in self.temps.iter_mut().zip(swept.temps) {
+                    t.0 = t.0.saturating_sub(freed);
+                }
                 self.temp = self.temp.saturating_sub(if self.ours { swept.freed } else { 0 });
             }
         }
@@ -184,6 +185,8 @@ pub struct Swept {
     pub freed: u64,
     /// 쓰는 중이라 남겨 둔 묶음의 수
     pub busy: usize,
+    /// 임시 파일에서 비운 용량을 `Wait` 마다 나눈 것. 짧은 기준으로 비운 것이 긴 기준에는 맞지 않을 수 있다.
+    temps: [u64; 3],
 }
 
 /// 하나로 보고 통째로 지우거나 남기는 파일이나 폴더
@@ -351,6 +354,7 @@ pub fn sweep(kinds: &[Kind], wait: Wait, quiet: bool, meter: &Meter) -> Vec<(Kin
     if quiet {
         sys::step_back();
     }
+    hooks::clog();
     let (home, now, hands) = (home(), SystemTime::now(), if quiet { 1 } else { 4 });
     let clear = |kind| home.as_ref().map_or(Swept::default(), |home| clear(home, kind, wait, now, hands, meter));
     kinds.iter().map(|&kind| (kind, clear(kind))).collect()
@@ -387,6 +391,8 @@ fn clear(home: &Path, kind: Kind, wait: Wait, now: SystemTime, hands: usize, met
             Some(freed) => {
                 done.freed += freed;
                 free(freed);
+                let fits = |w| kind == Kind::Temp && stale(u.used, now, patience(home, &u.path, w));
+                Wait::ALL.into_iter().filter(|w| fits(*w)).for_each(|w| done.temps[w as usize] += freed);
             }
             None => done.busy += 1,
         }
@@ -546,6 +552,19 @@ mod tests {
     }
 
     #[test]
+    fn 비운_용량을_기준마다_나누어_센다() {
+        let r = Room::new("split");
+        age(&r.put("weeks", 100), 8);
+        age(&r.put("days", 20), 2);
+        r.put("claude/project/session/note", 7);
+        r.put("hours", 3);
+        // 세 시간 뒤: 작업 폴더는 아직 두고, 나머지는 저마다 맞는 기준에만 센다
+        let later = SystemTime::now() + Duration::from_secs(3 * 3_600);
+        let done = clear(&r.0, Kind::Temp, Wait::Hour, later, 2, &Meter::default());
+        assert_eq!(done, Swept { freed: 123, busy: 0, temps: [123, 120, 100] });
+    }
+
+    #[test]
     fn 쓰는_중인_것은_기준이_짧아도_남긴다() {
         let r = Room::new("short");
         let held = File::open(r.put("open/log", 10)).unwrap();
@@ -574,14 +593,16 @@ mod tests {
         let of = |w| (s.after(w).of(Kind::Temp), s.after(w).of(Kind::Reports), s.after(w).cost(&[Kind::Temp]));
         assert_eq!(Wait::ALL.map(of), [(30, 5, Some(3)), (20, 5, Some(2)), (10, 5, Some(1))]);
         let mut s = s.after(Wait::Day);
-        s.less(&[(Kind::Temp, Swept { freed: 15, busy: 0 })]);
-        assert_eq!((s.of(Kind::Temp), s.after(Wait::Hour).of(Kind::Temp)), (5, 15));
+        // 하루 기준으로 비운 15 가운데 이레가 지난 것은 8 이다
+        s.less(&[(Kind::Temp, Swept { freed: 15, temps: [15, 15, 8], ..Default::default() })]);
+        assert_eq!(s.of(Kind::Temp), 5);
+        assert_eq!(Wait::ALL.map(|w| s.after(w).of(Kind::Temp)), [15, 5, 2]);
         assert_eq!(Wait::ALL.map(Wait::next), [Wait::Day, Wait::Week, Wait::Hour]);
     }
 
     #[test]
     fn 비운_용량은_잰_곳에서만_뺀다() {
-        let done = [(Kind::Temp, Swept { freed: 300, busy: 0 })];
+        let done = [(Kind::Temp, Swept { freed: 300, ..Default::default() })];
         for (ours, left) in [(true, 700), (false, 1_000)] {
             let mut s = Survey { temp: 1_000, ours, sizes: [300, 50, 0, 0], ..Default::default() };
             s.less(&done);
@@ -889,7 +910,10 @@ mod tests {
         ];
         let caches = [put(&format!(r"{chrome}\Cache\x")), put(r"Mozilla\Firefox\Profiles\a\cache2\x")];
         let now = SystemTime::now();
-        assert_eq!(clear(&r.0, Kind::Browser, Wait::Week, now, 2, &Meter::default()), Swept { freed: 4, busy: 0 });
+        assert_eq!(
+            clear(&r.0, Kind::Browser, Wait::Week, now, 2, &Meter::default()),
+            Swept { freed: 4, ..Default::default() }
+        );
         assert_eq!(clear(&r.0, Kind::Temp, Wait::Week, now, 2, &Meter::default()), Swept::default());
         assert!(theirs.iter().all(|p| p.exists()) && !caches.iter().any(|p| p.exists()));
         // 지우다 말고 꺼져서 남은 것도 오래되면 지운다
@@ -905,17 +929,17 @@ mod tests {
         fs::write(&cache, "12").unwrap();
         let clear = || clear(&r.0, Kind::Browser, Wait::Week, SystemTime::now(), 1, &Meter::default());
         let held = fs::File::open(&cache).unwrap();
-        assert_eq!(clear(), Swept { freed: 0, busy: 1 });
+        assert_eq!(clear(), Swept { busy: 1, ..Default::default() });
         drop(held);
         // 임시 폴더가 바깥을 가리키면 그리로 옮기지 않는다
         fs::remove_dir(r.0.join("Temp")).unwrap();
         fs::create_dir(r.0.join("real")).unwrap();
         point(&r.0.join("Temp"), &r.0.join("real"));
-        assert_eq!(clear(), Swept { freed: 0, busy: 1 });
+        assert_eq!(clear(), Swept { busy: 1, ..Default::default() });
         assert!(cache.exists() && r.0.join("real").read_dir().unwrap().next().is_none());
         // 임시 폴더가 없으면 만들어서 쓴다
         fs::remove_dir(r.0.join("Temp")).unwrap();
-        assert_eq!(clear(), Swept { freed: 2, busy: 0 });
+        assert_eq!(clear(), Swept { freed: 2, ..Default::default() });
         assert!(!cache.exists() && r.left().is_empty());
     }
 

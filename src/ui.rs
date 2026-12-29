@@ -109,8 +109,9 @@ enum Ctl {
     /// 임시 파일을 얼마나 쓰지 않아야 지울지
     Wait,
     Pick(Kind),
-    /// 부스트할 때 임시 파일도 정리하기와, 며칠마다 알아서 정리하기
+    /// 부스트할 때 임시 파일도 정리하기
     Along,
+    /// 며칠마다 알아서 정리하기
     Tidy,
     Startup,
     Storage,
@@ -327,8 +328,8 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 impl App {
     fn new(hwnd: HWND, widget: Widget, dpi: u32, stopped_at: Option<String>) -> Self {
-        let (mut s, older) = Settings::load();
-        if older {
+        let mut s = Settings::load();
+        if !s.told {
             // 묻지 않고 지우는 일이 새로 생겼다. 먼저 알리고, 알아서 부스트할 때는 내일부터 지운다.
             s.along_on = Some(sys::today());
         }
@@ -395,11 +396,6 @@ impl App {
         a.arm();
         a.show_widget();
         a.change_icons();
-        if older {
-            let text = "열려 있거나 1시간 안에 쓴 파일은 건드리지 않아요. 디스크 정리에서 끌 수 있어요";
-            a.tray.tell("이제 부스트할 때 임시 파일도 정리해요", text);
-            a.changed();
-        }
         a.pulse();
         // 켜자마자 바쁜 때는 피한다
         a.timer(UPDATE, MINUTE as u32);
@@ -699,11 +695,21 @@ impl App {
             percent: self.mem.percent.round().clamp(0.0, 100.0) as u8,
             over: self.mem.percent > self.s.rules.threshold as f64,
         };
-        if self.tray.show(on, self.s.gauge.then_some(level), tip) {
+        if self.tray.show(on, self.s.gauge.then_some(level), tip) && self.inform() {
             self.stop_timer(TRAY);
         } else {
             self.timer(TRAY, 2_000);
         }
+    }
+
+    /// 부스트할 때 임시 파일도 지우게 된 것을 한 번 알린다. 알릴 것이 남았으면 false.
+    fn inform(&mut self) -> bool {
+        let text = "열려 있거나 1시간 안에 쓴 파일은 건드리지 않아요. 디스크 정리에서 끌 수 있어요";
+        if !self.s.told && self.tray.tell("이제 부스트할 때 임시 파일도 정리해요", text) {
+            self.s.told = true;
+            self.changed();
+        }
+        self.s.told
     }
 
     /// 화면의 배율이 달라졌으면 아이콘을 그 크기로 다시 그린다

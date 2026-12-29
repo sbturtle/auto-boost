@@ -50,8 +50,11 @@ pub struct Clean {
     sure: bool,
     /// 방금 종류마다 비운 용량과, 남긴 것이 있으면 그 까닭
     said: Option<([u64; 4], String)>,
-    /// 부스트하면서 정리하는 중인지와, 마지막 부스트에서 비운 용량
-    along: bool,
+    /// 부스트하면서 정리하는 중이면, 알아서 부스트한 것인지
+    along: Option<bool>,
+    /// 다른 것을 정리하는 중에 부스트해서, 그것이 끝나면 임시 파일도 정리하기로 한 것
+    owed: Option<bool>,
+    /// 마지막 부스트에서 비운 용량
     pub also: u64,
 }
 
@@ -116,7 +119,7 @@ impl Clean {
 
     /// 부스트하면서 임시 파일을 정리하는 중이면, 지금까지 비운 용량
     pub fn alongside(&self) -> Option<u64> {
-        (self.sweeping && self.along).then(|| self.meter.freed(Kind::Temp))
+        self.along.filter(|_| self.sweeping).map(|_| self.meter.freed(Kind::Temp))
     }
 
     /// 고른 것들의 용량
@@ -167,6 +170,7 @@ impl App {
             }
             Ctl::Along => {
                 self.s.along = !self.s.along;
+                self.s.told = true; // 직접 바꿨으면 알고 있는 것이다
                 self.changed();
             }
             Ctl::Tidy => {
@@ -252,26 +256,33 @@ impl App {
 
     /// 부스트하고 나서 임시 파일도 정리한다. 알아서 부스트할 때는 자주 돌 수 있어서 하루에 한 번만 한다.
     pub fn sweep_along(&mut self, by_timer: bool) {
-        self.clean.also = 0;
-        let today = Some(sys::today());
-        if self.s.along && !self.clean.sweeping && !(by_timer && self.s.along_on == today) {
-            if by_timer {
-                self.s.along_on = today;
-                self.changed();
-            }
+        let c = &mut self.clean;
+        c.also = 0;
+        let enough = by_timer && self.s.along_on == Some(sys::today());
+        if !self.s.along || !self.s.told || enough {
+            return;
+        }
+        if !c.sweeping {
             self.sweep(vec![Kind::Temp], by_timer);
-            self.clean.along = true;
+            self.clean.along = Some(by_timer);
+        } else if !c.jobs.contains(&Kind::Temp) {
+            // 직접 누른 것이 하나라도 있으면 직접 누른 것으로 친다
+            c.owed = Some(by_timer && c.owed != Some(false));
         }
     }
 
     pub fn swept(&mut self, done: Vec<(Kind, Swept)>, quiet: bool) {
         hooks::log(&format!("swept {done:?}"));
         self.clean.sweeping = false;
-        let along = std::mem::take(&mut self.clean.along);
-        if along {
+        let along = self.clean.along.take();
+        if let Some(by_timer) = along {
             // 오래 걸렸어도 결과를 볼 수 있게, 부스트가 이제 끝난 것으로 친다
             self.clean.also = done.iter().map(|d| d.1.freed).sum();
             self.boosted_at = sys::awake_ms();
+            if by_timer {
+                // 정리하다가 꺼졌으면 적지 않아서, 다음에 부스트할 때 다시 한다
+                self.s.along_on = Some(sys::today());
+            }
         }
         self.clean.lane.landing = self.sheet == Sheet::Clean && self.open();
         self.clean.weighed_at = Some(sys::awake_ms());
@@ -279,7 +290,7 @@ impl App {
         if let Some(s) = &mut self.clean.survey {
             s.less(&done);
         }
-        self.weigh(quiet || along);
+        self.weigh(quiet || along.is_some());
         let tried = |kind| done.iter().any(|d| d.0 == kind);
         // 브라우저가 켜져 있으면 캐시를 쥐고 있다
         let browser = done.iter().any(|d| d.0 == Kind::Browser && d.1.busy > 0);
@@ -293,10 +304,13 @@ impl App {
             freed[*kind as usize] = swept.freed;
         }
         // 부스트하다가 비울 것이 없었던 것까지 알리지는 않는다
-        self.clean.said = (!along || self.clean.also > 0).then_some((freed, left));
+        self.clean.said = (along.is_none() || self.clean.also > 0).then_some((freed, left));
         // 하나만 정리했는데 날짜를 적으면, 알아서 정리할 때 나머지까지 함께 미뤄진다
         if Kind::SAFE.into_iter().all(tried) {
             self.s.tidied = Some(sys::today());
+        }
+        if let Some(by_timer) = self.clean.owed.take() {
+            self.sweep_along(by_timer);
         }
         self.changed();
         self.switch_if_idle();

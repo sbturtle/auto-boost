@@ -31,6 +31,9 @@ pub struct Settings {
     /// 부스트할 때 임시 파일도 지울지와, 알아서 부스트하면서 마지막으로 지운 날
     pub along: bool,
     pub along_on: Option<Date>,
+    /// 부스트할 때 임시 파일도 지운다는 것을 사용자가 아는지. 1.6.1까지는 지우지 않았으므로, 그때부터 쓰던 사용자에게는
+    /// 먼저 알려야 한다. 알리기 전에는 지우지 않고, 껐다 켜도 다시 알릴 수 있게 설정 파일도 예전 모양으로 둔다.
+    pub told: bool,
     /// 임시 파일을 얼마나 쓰지 않아야 지울지
     pub wait: Wait,
     /// 임시 파일과 오류 기록을 며칠마다 알아서 지울지
@@ -68,6 +71,7 @@ impl Default for Settings {
             warn: true,
             along: true,
             along_on: None,
+            told: true,
             wait: Wait::Hour,
             tidy: false,
             tidied: None,
@@ -86,10 +90,10 @@ pub fn path() -> Option<PathBuf> {
 }
 
 impl Settings {
-    /// 저장해 둔 설정과, 그것이 부스트할 때 임시 파일을 지우지 않던 버전(1.6.1까지)의 것인지
-    pub fn load() -> (Self, bool) {
+    /// 저장해 둔 설정. 없으면 기본값이다.
+    pub fn load() -> Self {
         let text = path().and_then(|p| std::fs::read_to_string(p).ok());
-        text.map_or((Self::default(), false), |t| (Self::parse(&t), !t.contains("boost_temp=")))
+        text.map_or(Self::default(), |t| Self { told: t.contains("boost_temp="), ..Self::parse(&t) })
     }
 
     /// 저장했으면 true. 백신이나 백업 프로그램이 파일을 잠깐 붙잡고 있으면 실패할 수 있다.
@@ -101,12 +105,15 @@ impl Settings {
     fn format(&self) -> String {
         let r = &self.rules;
         let mut s = format!(
-            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\npet={}\nrecord={}\ngauge={}\nwarn={}\ntidy={}\nboost_temp={}\ntemp_age={}\n",
+            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\npet={}\nrecord={}\ngauge={}\nwarn={}\ntidy={}\ntemp_age={}\n",
             self.on, r.threshold, r.every, r.slow_on, r.slow_after, r.slow_every, r.stop_on, r.stop_after,
             if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update, self.widget,
             self.widget_size, self.pet.key(), self.record, self.gauge, self.warn, self.tidy,
-            self.along, self.wait.key(),
+            self.wait.key(),
         );
+        if self.told {
+            s += &format!("boost_temp={}\n", self.along);
+        }
         if let Some(d) = self.along_on {
             s += &format!("boost_temp_on={d}\n");
         }
@@ -216,6 +223,7 @@ mod tests {
             warn: false,
             along: false,
             along_on: Some(Date(2026, 12, 3)),
+            told: true,
             wait: Wait::Day,
             tidy: true,
             tidied: Some(Date(2026, 12, 4)),
@@ -231,6 +239,9 @@ mod tests {
         s.widget_at = None;
         assert_eq!(Settings::parse(&s.format()), s);
         assert_eq!(Settings::parse(&Settings::default().format()), Settings::default());
+        // 알리기 전에 저장하면, 다음에 켤 때도 알리지 않은 것을 알 수 있어야 한다
+        assert!(Settings::default().format().contains("boost_temp="));
+        assert!(!Settings { told: false, ..s }.format().contains("boost_temp="));
     }
 
     #[test]
