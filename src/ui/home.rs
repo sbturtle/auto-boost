@@ -99,7 +99,9 @@ impl App {
         let t = &self.theme;
         let head = rect(L, 285.0, 220.0, 24.0);
         let line = |s: &str, c| g.text(s, rect(L, 309.0, 224.0, 20.0), Font::Small, Align::Left, c);
-        let fresh = sys::awake_ms().saturating_sub(self.boosted_at) < FRESH;
+        let sweeping = self.clean.alongside();
+        // 임시 파일을 정리하는 동안에는 오래 걸려도 어디까지 했는지 보여 준다
+        let fresh = sweeping.is_some() || sys::awake_ms().saturating_sub(self.boosted_at) < FRESH;
         match &self.last {
             _ if self.boosting => {
                 g.text("부스트하는 중…", head, Font::Head, Align::Left, t.text);
@@ -113,8 +115,9 @@ impl App {
             }
             Some((_, o @ Outcome { error: None, .. })) if fresh => {
                 let big = rect(L, 282.0, 226.0, 28.0);
-                g.text(&freed(o, self.mem.total), big, Font::Result, Align::Left, t.blue_text);
-                line(&format!("{:.1}% → {:.1}% · 방금", o.before, o.after), t.sub);
+                let (words, more) = result(freed(o, self.mem.total), sweeping, self.clean.also);
+                g.text(&words, big, Font::Result, Align::Left, t.blue_text);
+                line(&format!("{:.1}% → {:.1}% · {more}", o.before, o.after), t.sub);
             }
             last => {
                 self.draw_next(g, head);
@@ -199,13 +202,26 @@ impl App {
     }
 }
 
-/// 부스트해서 비운 양
-pub fn freed(o: &Outcome, total: u64) -> String {
+/// 부스트해서 비운 양. 거의 그대로면 없다.
+pub fn freed(o: &Outcome, total: u64) -> Option<u64> {
     let bytes = ((o.before - o.after) / 100.0 * total as f64) as u64; // 늘었으면 0 이 된다
-    match bytes >> 20 {
-        0..50 => "더 비울 것이 없었어요".into(),
-        _ => format!("{} 비웠어요", size(bytes)),
-    }
+    Some(bytes).filter(|b| b >> 20 >= 50)
+}
+
+/// 부스트한 결과를 크게 적는 말과, 사용률 옆에 적는 말. 임시 파일은 정리하는 중(`now`)이거나 다 했다(`also`).
+pub fn result(freed: Option<u64>, now: Option<u64>, also: u64) -> (String, String) {
+    let small = match (now, also) {
+        (Some(0), _) => "임시 파일 정리 중…".into(),
+        (Some(n), _) => format!("임시 파일 {} 비움…", size(n)),
+        (None, n) if n > 0 && freed.is_some() => format!("임시 파일 {} 비움", size(n)),
+        _ => "방금".into(),
+    };
+    let big = match freed {
+        Some(n) => format!("{} 비웠어요", size(n)),
+        None if now.is_none() && also > 0 => format!("임시 파일 {} 비웠어요", size(also)),
+        None => "더 비울 것이 없었어요".into(),
+    };
+    (big, small)
 }
 
 /// 알아서 부스트해도 기준보다 높을 때의 알림. 제목과 내용이다.
@@ -223,8 +239,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 함께_정리한_임시_파일도_알려_준다() {
+        let (gb, told) = (1 << 30, |freed, now, also| {
+            let (big, small) = result(freed, now, also);
+            format!("{big} / {small}")
+        });
+        assert_eq!(told(Some(gb), Some(0), 0), "1.0GB 비웠어요 / 임시 파일 정리 중…");
+        assert_eq!(told(Some(gb), Some(gb), 0), "1.0GB 비웠어요 / 임시 파일 1.0GB 비움…");
+        assert_eq!(told(Some(gb), None, gb), "1.0GB 비웠어요 / 임시 파일 1.0GB 비움");
+        assert_eq!(told(Some(gb), None, 0), "1.0GB 비웠어요 / 방금");
+        // 메모리는 거의 그대로인데 임시 파일을 비웠을 때
+        assert_eq!(told(None, None, gb), "임시 파일 1.0GB 비웠어요 / 방금");
+        assert_eq!(told(None, None, 0), "더 비울 것이 없었어요 / 방금");
+    }
+
+    #[test]
     fn 비운_양을_알려_준다() {
-        let words = |before, after| freed(&Outcome { before, after, error: None }, 32 << 30);
+        let words = |before, after| result(freed(&Outcome { before, after, error: None }, 32 << 30), None, 0).0;
         assert_eq!(words(62.0, 57.0), "1.6GB 비웠어요");
         assert_eq!(words(62.0, 61.0), "328MB 비웠어요");
         // 거의 그대로거나 그사이 다른 앱이 더 썼을 때

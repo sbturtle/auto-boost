@@ -694,7 +694,8 @@ impl App {
             (Some(Part::Boost), ..) => "지금 부스트".into(),
             (_, Some((_, o)), ..) if now.saturating_sub(self.boosted_at) < FRESH => match o.error {
                 Some(_) => "부스트하지 못했어요".into(),
-                None => home::freed(o, self.mem.total),
+                // 위젯에는 자리가 좁아서 메모리만 적는다
+                None => home::result(home::freed(o, self.mem.total), None, 0).0,
             },
             // 구석에서 초가 계속 바뀌면 눈에 거슬린다. 정확한 시간은 창에서 보인다.
             (_, _, Some(w), _) => format!("{}분 뒤 확인", w.next.saturating_sub(now).div_ceil(MINUTE).max(1)),

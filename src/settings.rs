@@ -1,6 +1,7 @@
 //! 설정 저장. `%LOCALAPPDATA%\AutoBoost\settings.ini` 에 `이름=값` 으로 둔다.
 
 use crate::boost::Method;
+use crate::clean::Wait;
 use crate::hooks;
 use crate::pet::Pet;
 use crate::rules::{Field, Rules};
@@ -27,7 +28,15 @@ pub struct Settings {
     pub gauge: bool,
     /// 알아서 부스트했는데도 기준보다 높으면 알릴지
     pub warn: bool,
-    /// 오래된 임시 파일을 며칠마다 알아서 지울지
+    /// 부스트할 때 임시 파일도 지울지와, 알아서 부스트하면서 마지막으로 지운 날
+    pub along: bool,
+    pub along_on: Option<Date>,
+    /// 부스트할 때 임시 파일도 지운다는 것을 사용자가 아는지. 1.6.1까지는 지우지 않았으므로, 그때부터 쓰던 사용자에게는
+    /// 먼저 알려야 한다. 알리기 전에는 지우지 않고, 껐다 켜도 다시 알릴 수 있게 설정 파일도 예전 모양으로 둔다.
+    pub told: bool,
+    /// 임시 파일을 얼마나 쓰지 않아야 지울지
+    pub wait: Wait,
+    /// 임시 파일과 오류 기록을 며칠마다 알아서 지울지
     pub tidy: bool,
     /// 마지막으로 정리한 날
     pub tidied: Option<Date>,
@@ -60,6 +69,10 @@ impl Default for Settings {
             record: false,
             gauge: true,
             warn: true,
+            along: true,
+            along_on: None,
+            told: true,
+            wait: Wait::Hour,
             tidy: false,
             tidied: None,
             widget_at: None,
@@ -77,8 +90,10 @@ pub fn path() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// 저장해 둔 설정. 없으면 기본값이다.
     pub fn load() -> Self {
-        path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Self::parse(&t)).unwrap_or_default()
+        let text = path().and_then(|p| std::fs::read_to_string(p).ok());
+        text.map_or(Self::default(), |t| Self::parse(&t))
     }
 
     /// 저장했으면 true. 백신이나 백업 프로그램이 파일을 잠깐 붙잡고 있으면 실패할 수 있다.
@@ -90,11 +105,18 @@ impl Settings {
     fn format(&self) -> String {
         let r = &self.rules;
         let mut s = format!(
-            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\npet={}\nrecord={}\ngauge={}\nwarn={}\ntidy={}\n",
+            "on={}\nthreshold={}\nevery={}\nslow_on={}\nslow_after={}\nslow_every={}\nstop_on={}\nstop_after={}\nmethod={}\nupdate={}\nwidget={}\nwidget_size={}\npet={}\nrecord={}\ngauge={}\nwarn={}\ntidy={}\ntemp_age={}\n",
             self.on, r.threshold, r.every, r.slow_on, r.slow_after, r.slow_every, r.stop_on, r.stop_after,
             if self.method == Method::PcManager { "pc-manager" } else { "quiet" }, self.update, self.widget,
             self.widget_size, self.pet.key(), self.record, self.gauge, self.warn, self.tidy,
+            self.wait.key(),
         );
+        if self.told {
+            s += &format!("boost_temp={}\n", self.along);
+        }
+        if let Some(d) = self.along_on {
+            s += &format!("boost_temp_on={d}\n");
+        }
         if let Some(d) = self.tidied {
             s += &format!("tidied={d}\n");
         }
@@ -112,7 +134,7 @@ impl Settings {
 
     /// 모르는 줄은 무시하고, 범위를 벗어난 값은 범위 안으로 맞춘다.
     fn parse(text: &str) -> Self {
-        let mut s = Self::default();
+        let mut s = Self { told: false, ..Self::default() };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -139,6 +161,7 @@ impl Settings {
                 ("gauge", Ok(b)) => s.gauge = b,
                 ("warn", Ok(b)) => s.warn = b,
                 ("tidy", Ok(b)) => s.tidy = b,
+                ("boost_temp", Ok(b)) => (s.along, s.told) = (b, true),
                 _ => {}
             }
             if k == "method" {
@@ -147,8 +170,14 @@ impl Settings {
             if let ("pet", Some(p)) = (k, Pet::ALL.into_iter().find(|p| p.key() == v)) {
                 s.pet = p;
             }
+            if let ("temp_age", Some(w)) = (k, Wait::ALL.into_iter().find(|w| w.key() == v)) {
+                s.wait = w;
+            }
             if k == "tidied" {
                 s.tidied = Date::parse(v);
+            }
+            if k == "boost_temp_on" {
+                s.along_on = Date::parse(v);
             }
             if k == "pet_color" {
                 s.tint = u32::from_str_radix(v, 16).ok().filter(|c| *c <= 0xFFFFFF);
@@ -192,6 +221,10 @@ mod tests {
             record: true,
             gauge: false,
             warn: false,
+            along: false,
+            along_on: Some(Date(2026, 12, 3)),
+            told: true,
+            wait: Wait::Day,
             tidy: true,
             tidied: Some(Date(2026, 12, 4)),
             widget_at: Some((-2100, 40)), // 왼쪽 모니터는 좌표가 음수다
@@ -206,25 +239,42 @@ mod tests {
         s.widget_at = None;
         assert_eq!(Settings::parse(&s.format()), s);
         assert_eq!(Settings::parse(&Settings::default().format()), Settings::default());
+        // 알리기 전에 저장하면, 다음에 켤 때도 알리지 않은 것을 알 수 있어야 한다
+        let old = Settings { told: false, ..Settings::default() };
+        assert_eq!(Settings::parse(&old.format()), old);
+        // 손으로 고치면서 띄어 썼어도 사용자가 정한 것이다
+        let off = Settings::parse("boost_temp = false");
+        assert_eq!((off.along, off.told), (false, true));
+        assert_eq!(Settings::parse(&off.format()), off);
     }
 
     #[test]
     fn 깨진_설정은_기본값이나_범위_안으로_고친다() {
-        assert_eq!(Settings::parse(""), Settings::default());
-        assert_eq!(Settings::parse("쓰레기\n=\nthreshold=abc\non=maybe\nmethod=?\n"), Settings::default());
+        let plain = Settings { told: false, ..Settings::default() };
+        assert_eq!(Settings::parse(""), plain);
+        assert_eq!(Settings::parse("쓰레기\n=\nthreshold=abc\non=maybe\nmethod=?\n"), plain);
         let s = Settings::parse("threshold=300\nevery=0\r\nslow_every=99999\r\non = true\r\n");
         assert_eq!((s.rules.threshold, s.rules.every, s.rules.slow_every, s.on), (95, 1, 240, true));
         for (text, want) in [("5", 70), ("99999", 200), ("-3", 100), ("크게", 100), ("", 100)] {
             assert_eq!(Settings::parse(&format!("widget_size={text}")).widget_size, want, "{text}");
         }
-        for bad in ["pet=dog", "pet=", "pet_color=", "pet_color=red", "pet_color=1000000", "pet_color=-1"] {
-            assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
+        for bad in [
+            "pet=dog",
+            "pet=",
+            "pet_color=",
+            "pet_color=red",
+            "pet_color=1000000",
+            "pet_color=-1",
+            "temp_age=",
+            "temp_age=0",
+        ] {
+            assert_eq!(Settings::parse(bad), plain, "{bad}");
         }
         for bad in ["widget_at=", "widget_at=3", "widget_at=a,b", "widget_at=1,2,3", "widget_at=99999999999,0"] {
-            assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
+            assert_eq!(Settings::parse(bad), plain, "{bad}");
         }
         for bad in ["widget_screen=", "widget_screen=화면", "widget_screen=123456789"] {
-            assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
+            assert_eq!(Settings::parse(bad), plain, "{bad}");
         }
     }
 }

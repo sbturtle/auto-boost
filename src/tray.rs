@@ -63,7 +63,7 @@ impl Tray {
     /// 바뀐 것이 있을 때만 갱신한다. 등록에 실패하면 false(작업 표시줄이 아직 준비되지 않은 경우).
     pub fn show(&mut self, on: bool, level: Option<Level>, tip: String) -> bool {
         let now = Some((on, level, tip));
-        if self.shown == now && (self.added || hooks::many()) {
+        if self.shown == now && self.ready() {
             return true;
         }
         self.shown = now;
@@ -89,7 +89,7 @@ impl Tray {
             copy(&mut d.szTip, tip);
             if hooks::many() {
                 hooks::tray(&format!("{on} {level:?} {}", self.drawn.is_some()), d.hIcon.0 as usize);
-                return true;
+                return !hooks::trayless();
             }
         }
         if self.added && win::tray(NIM_MODIFY, &d) {
@@ -104,11 +104,19 @@ impl Tray {
         self.added
     }
 
-    /// 알림을 띄운다. 방해 금지 중이면 Windows 가 알림 센터에만 넣는다.
-    pub fn tell(&self, title: &str, text: &str) {
+    /// 아이콘이 나와 있는지
+    fn ready(&self) -> bool {
+        self.added || hooks::many() && !hooks::trayless()
+    }
+
+    /// 알림을 띄운다. 아이콘이 아직 없으면 띄울 수 없어서 false. 방해 금지 중이면 Windows 가 알림 센터에만 넣는다.
+    pub fn tell(&self, title: &str, text: &str) -> bool {
+        if !self.ready() {
+            return false;
+        }
         hooks::log(&format!("tell {title} | {text}"));
-        if hooks::many() || !self.added {
-            return;
+        if hooks::many() {
+            return true;
         }
         let mut d = self.data();
         d.uFlags = NIF_INFO;
@@ -116,7 +124,7 @@ impl Tray {
         copy(&mut d.szInfo, text);
         d.dwInfoFlags = NIIF_USER | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
         d.hBalloonIcon = self.still[1].0;
-        win::tray(NIM_MODIFY, &d);
+        win::tray(NIM_MODIFY, &d)
     }
 
     /// 탐색기가 다시 시작되면 아이콘이 사라지므로 새로 등록하게 한다
