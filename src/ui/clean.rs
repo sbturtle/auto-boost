@@ -293,7 +293,10 @@ impl App {
             s.less(&done);
         }
         self.weigh(quiet || along.is_some());
-        let done = [std::mem::take(&mut self.clean.before), done].concat();
+        let before = std::mem::take(&mut self.clean.before);
+        // 부스트하다가 비울 것이 없었던 것까지 알리지는 않는다
+        let worth = along.is_none() || !before.is_empty() || self.clean.also > 0;
+        let done = [before, done].concat();
         let tried = |kind| done.iter().any(|d| d.0 == kind);
         // 브라우저가 켜져 있으면 캐시를 쥐고 있다
         let browser = done.iter().any(|d| d.0 == Kind::Browser && d.1.busy > 0);
@@ -306,8 +309,7 @@ impl App {
         for (kind, swept) in &done {
             freed[*kind as usize] = swept.freed;
         }
-        // 부스트하다가 비울 것이 없었던 것까지 알리지는 않는다
-        self.clean.said = (along.is_none() || freed != [0; 4]).then_some((freed, left));
+        self.clean.said = worth.then_some((freed, left));
         // 하나만 정리했는데 날짜를 적으면, 알아서 정리할 때 나머지까지 함께 미뤄진다
         if Kind::SAFE.into_iter().all(tried) {
             self.s.tidied = Some(sys::today());
