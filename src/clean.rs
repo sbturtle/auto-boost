@@ -593,7 +593,7 @@ mod tests {
         let of = |w| (s.after(w).of(Kind::Temp), s.after(w).of(Kind::Reports), s.after(w).cost(&[Kind::Temp]));
         assert_eq!(Wait::ALL.map(of), [(30, 5, Some(3)), (20, 5, Some(2)), (10, 5, Some(1))]);
         let mut s = s.after(Wait::Day);
-        // 하루 기준으로 비운 15 가운데 이레가 지난 것은 8 이다
+        // 하루 기준으로 비운 15 가운데 이레가 지난 것은 8이다
         s.less(&[(Kind::Temp, Swept { freed: 15, temps: [15, 15, 8], ..Default::default() })]);
         assert_eq!(s.of(Kind::Temp), 5);
         assert_eq!(Wait::ALL.map(|w| s.after(w).of(Kind::Temp)), [15, 5, 2]);

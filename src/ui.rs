@@ -328,15 +328,10 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 impl App {
     fn new(hwnd: HWND, widget: Widget, dpi: u32, stopped_at: Option<String>) -> Self {
-        let mut s = Settings::load();
-        if !s.told {
-            // 묻지 않고 지우는 일이 새로 생겼다. 먼저 알리고, 알아서 부스트할 때는 내일부터 지운다.
-            s.along_on = Some(sys::today());
-        }
         let mut a = App {
             hwnd,
             dpi,
-            s,
+            s: Settings::load(),
             watch: None,
             stopped_at,
             boosting: false,
@@ -702,11 +697,12 @@ impl App {
         }
     }
 
-    /// 부스트할 때 임시 파일도 지우게 된 것을 한 번 알린다. 알릴 것이 남았으면 false.
+    /// 부스트할 때 임시 파일도 지우게 된 것을 한 번 알린다. 알아서 부스트할 때는 알린 다음 날부터 지운다.
+    /// 알릴 것이 남았으면 false.
     fn inform(&mut self) -> bool {
         let text = "열려 있거나 1시간 안에 쓴 파일은 건드리지 않아요. 디스크 정리에서 끌 수 있어요";
         if !self.s.told && self.tray.tell("이제 부스트할 때 임시 파일도 정리해요", text) {
-            self.s.told = true;
+            (self.s.told, self.s.along_on) = (true, Some(sys::today()));
             self.changed();
         }
         self.s.told

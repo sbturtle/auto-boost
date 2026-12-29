@@ -93,7 +93,7 @@ impl Settings {
     /// 저장해 둔 설정. 없으면 기본값이다.
     pub fn load() -> Self {
         let text = path().and_then(|p| std::fs::read_to_string(p).ok());
-        text.map_or(Self::default(), |t| Self { told: t.contains("boost_temp="), ..Self::parse(&t) })
+        text.map_or(Self::default(), |t| Self::parse(&t))
     }
 
     /// 저장했으면 true. 백신이나 백업 프로그램이 파일을 잠깐 붙잡고 있으면 실패할 수 있다.
@@ -134,7 +134,7 @@ impl Settings {
 
     /// 모르는 줄은 무시하고, 범위를 벗어난 값은 범위 안으로 맞춘다.
     fn parse(text: &str) -> Self {
-        let mut s = Self::default();
+        let mut s = Self { told: false, ..Self::default() };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -161,7 +161,7 @@ impl Settings {
                 ("gauge", Ok(b)) => s.gauge = b,
                 ("warn", Ok(b)) => s.warn = b,
                 ("tidy", Ok(b)) => s.tidy = b,
-                ("boost_temp", Ok(b)) => s.along = b,
+                ("boost_temp", Ok(b)) => (s.along, s.told) = (b, true),
                 _ => {}
             }
             if k == "method" {
@@ -240,14 +240,19 @@ mod tests {
         assert_eq!(Settings::parse(&s.format()), s);
         assert_eq!(Settings::parse(&Settings::default().format()), Settings::default());
         // 알리기 전에 저장하면, 다음에 켤 때도 알리지 않은 것을 알 수 있어야 한다
-        assert!(Settings::default().format().contains("boost_temp="));
-        assert!(!Settings { told: false, ..s }.format().contains("boost_temp="));
+        let old = Settings { told: false, ..Settings::default() };
+        assert_eq!(Settings::parse(&old.format()), old);
+        // 손으로 고치면서 띄어 썼어도 사용자가 정한 것이다
+        let off = Settings::parse("boost_temp = false");
+        assert_eq!((off.along, off.told), (false, true));
+        assert_eq!(Settings::parse(&off.format()), off);
     }
 
     #[test]
     fn 깨진_설정은_기본값이나_범위_안으로_고친다() {
-        assert_eq!(Settings::parse(""), Settings::default());
-        assert_eq!(Settings::parse("쓰레기\n=\nthreshold=abc\non=maybe\nmethod=?\n"), Settings::default());
+        let plain = Settings { told: false, ..Settings::default() };
+        assert_eq!(Settings::parse(""), plain);
+        assert_eq!(Settings::parse("쓰레기\n=\nthreshold=abc\non=maybe\nmethod=?\n"), plain);
         let s = Settings::parse("threshold=300\nevery=0\r\nslow_every=99999\r\non = true\r\n");
         assert_eq!((s.rules.threshold, s.rules.every, s.rules.slow_every, s.on), (95, 1, 240, true));
         for (text, want) in [("5", 70), ("99999", 200), ("-3", 100), ("크게", 100), ("", 100)] {
@@ -263,13 +268,13 @@ mod tests {
             "temp_age=",
             "temp_age=0",
         ] {
-            assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
+            assert_eq!(Settings::parse(bad), plain, "{bad}");
         }
         for bad in ["widget_at=", "widget_at=3", "widget_at=a,b", "widget_at=1,2,3", "widget_at=99999999999,0"] {
-            assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
+            assert_eq!(Settings::parse(bad), plain, "{bad}");
         }
         for bad in ["widget_screen=", "widget_screen=화면", "widget_screen=123456789"] {
-            assert_eq!(Settings::parse(bad), Settings::default(), "{bad}");
+            assert_eq!(Settings::parse(bad), plain, "{bad}");
         }
     }
 }
