@@ -106,7 +106,11 @@ enum Ctl {
     Halt(usize),
     // 정리 화면
     Sweep,
+    /// 임시 파일을 얼마나 쓰지 않아야 지울지
+    Wait,
     Pick(Kind),
+    /// 부스트할 때 임시 파일도 정리하기와, 며칠마다 알아서 정리하기
+    Along,
     Tidy,
     Startup,
     Storage,
@@ -127,12 +131,21 @@ enum Ctl {
     Entry,
 }
 
+impl Ctl {
+    /// 정리 화면에 있는 것인지
+    fn cleans(self) -> bool {
+        use Ctl::*;
+        matches!(self, Sweep | Wait | Pick(_) | Along | Tidy | Startup | Storage)
+    }
+}
+
 /// 누를 수 있는 것들. Tab 으로 옮겨 다니는 순서이기도 하다. 지금 화면에 없는 것은 `enabled` 가 걸러 낸다.
 fn controls() -> impl Iterator<Item = Ctl> {
     let home = [Ctl::Power, Ctl::Value(Field::Threshold), Ctl::Now, Ctl::ToServers, Ctl::ToSettings];
     let turn = [Ctl::Back, Ctl::Older, Ctl::Newer];
     let servers = (0..servers::SHOWN).flat_map(|i| [Ctl::Visit(i), Ctl::Halt(i)]);
-    let clean = [Ctl::Sweep].into_iter().chain(Kind::ALL.map(Ctl::Pick)).chain([Ctl::Tidy, Ctl::Startup, Ctl::Storage]);
+    let clean = [Ctl::Sweep, Ctl::Wait].into_iter().chain(Kind::ALL.map(Ctl::Pick));
+    let clean = clean.chain([Ctl::Along, Ctl::Tidy, Ctl::Startup, Ctl::Storage]);
     let page = [By::Time, By::Memory, By::Cpu].map(Ctl::Rank).into_iter().chain([Ctl::Erase, Ctl::Record]);
     let options = [
         Ctl::Value(Field::Every),
@@ -268,8 +281,8 @@ struct App {
     /// 마지막으로 휠을 굴린 값과 자리. 기준선이 마우스 밑에서 빠져나가도 이어서 굴릴 수 있게 한다.
     wheel: Option<(Field, f32, f32)>,
     /// 스위치 손잡이 위치(0=끔, 1=켬): 전원, 늦추기, 끄기, 시작 프로그램, 자동 업데이트, 위젯, 앱 기록,
-    /// 정리할 것 넷, 알아서 정리하기, 트레이의 물 높이, 알림
-    knobs: [f32; 14],
+    /// 정리할 것 넷, 알아서 정리하기, 트레이의 물 높이, 알림, 부스트할 때 임시 파일도 정리하기
+    knobs: [f32; 15],
     water: Water,
     /// 창의 물에 뜬 캐릭터
     actor: Actor,
@@ -314,10 +327,15 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 impl App {
     fn new(hwnd: HWND, widget: Widget, dpi: u32, stopped_at: Option<String>) -> Self {
+        let (mut s, older) = Settings::load();
+        if older {
+            // 묻지 않고 지우는 일이 새로 생겼다. 먼저 알리고, 알아서 부스트할 때는 내일부터 지운다.
+            s.along_on = Some(sys::today());
+        }
         let mut a = App {
             hwnd,
             dpi,
-            s: Settings::load(),
+            s,
             watch: None,
             stopped_at,
             boosting: false,
@@ -355,7 +373,7 @@ impl App {
             edit: None,
             drag: None,
             wheel: None,
-            knobs: [0.0; 14],
+            knobs: [0.0; 15],
             water: Water::at(0.0),
             actor: Actor::new(false),
             last_frame: None,
@@ -377,6 +395,11 @@ impl App {
         a.arm();
         a.show_widget();
         a.change_icons();
+        if older {
+            let text = "열려 있거나 1시간 안에 쓴 파일은 건드리지 않아요. 디스크 정리에서 끌 수 있어요";
+            a.tray.tell("이제 부스트할 때 임시 파일도 정리해요", text);
+            a.changed();
+        }
         a.pulse();
         // 켜자마자 바쁜 때는 피한다
         a.timer(UPDATE, MINUTE as u32);
@@ -404,13 +427,13 @@ impl App {
         win::redraw(self.hwnd, Some(&r));
     }
 
-    fn switches(&self) -> [bool; 14] {
+    fn switches(&self) -> [bool; 15] {
         let (s, r) = (&self.s, &self.s.rules);
         let [temp, reports, browser, bin] = Kind::ALL.map(|k| self.clean.chosen(k));
         let on = self.watch.is_some();
         let general = [on, r.slow_on, r.stop_on, self.autostart, s.update, s.widget, s.record];
         let [a, b, c, d, e, f, g] = general;
-        [a, b, c, d, e, f, g, temp, reports, browser, bin, s.tidy, s.gauge, s.warn]
+        [a, b, c, d, e, f, g, temp, reports, browser, bin, s.tidy, s.gauge, s.warn, s.along]
     }
 
     fn open(&self) -> bool {
@@ -602,7 +625,8 @@ impl App {
                 self.widget.actor.end(r.error.is_none());
                 self.actor.end(r.error.is_none());
                 self.home.stale();
-                if r.error.is_none() {
+                let done = r.error.is_none();
+                if done {
                     self.recorder.boosted();
                     if r.after <= self.s.rules.threshold as f64 {
                         self.alarm.ease();
@@ -613,6 +637,9 @@ impl App {
                 }
                 self.last = Some((sys::clock_hhmm(), r));
                 self.boosted_at = sys::awake_ms();
+                if done {
+                    self.sweep_along(by_timer);
+                }
                 self.measure();
                 self.switch_if_idle();
             }
@@ -814,7 +841,7 @@ impl App {
             Ctl::Older | Ctl::Newer if self.sheet == Sheet::Servers => self.servers_enabled(c),
             Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_enabled(c),
             Ctl::Visit(_) | Ctl::Halt(_) => self.servers_enabled(c),
-            Ctl::Sweep | Ctl::Pick(_) | Ctl::Tidy | Ctl::Startup | Ctl::Storage => self.clean_enabled(c),
+            c if c.cleans() => self.clean_enabled(c),
             Ctl::Pet(_) | Ctl::Tint(_) | Ctl::Size(_) | Ctl::Back => self.looks_enabled(c),
             Ctl::Widget => matches!(self.sheet, Sheet::Settings | Sheet::Looks),
             _ if self.sheet != Sheet::Settings => false,
@@ -900,7 +927,9 @@ impl App {
             Ctl::ToServers => self.turn_to(Sheet::Servers),
             Ctl::ToSettings | Ctl::Back => self.turn_to(Sheet::Settings),
             Ctl::Looks => self.turn_to(Sheet::Looks),
-            Ctl::Sweep | Ctl::Pick(_) | Ctl::Tidy | Ctl::Startup | Ctl::Storage => self.clean_activate(c),
+            Ctl::Sweep | Ctl::Wait | Ctl::Pick(_) | Ctl::Along | Ctl::Tidy | Ctl::Startup | Ctl::Storage => {
+                self.clean_activate(c)
+            }
             Ctl::Older | Ctl::Newer if self.sheet == Sheet::Servers => self.servers_activate(c),
             Ctl::Visit(_) | Ctl::Halt(_) => self.servers_activate(c),
             Ctl::Older | Ctl::Newer | Ctl::Rank(_) | Ctl::Record | Ctl::Erase => self.page_activate(c),

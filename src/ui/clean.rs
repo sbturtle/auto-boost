@@ -4,7 +4,7 @@ use super::lane::{Gone, Lane};
 use super::page::chevron;
 use super::view::{size, W, WHITE};
 use super::*;
-use crate::clean::{survey, sweep, Kind, Meter, Survey, Swept};
+use crate::clean::{survey, sweep, Kind, Meter, Survey, Swept, Wait};
 use crate::gfx::{rect, rgb, Align, Font, Gfx, Rect};
 use crate::sys::Date;
 use std::sync::Arc;
@@ -15,11 +15,12 @@ const R: f32 = W - 24.0;
 const SAYS: Rect = rect(L + 64.0, 102.0, R - L - 64.0, 54.0);
 /// 정리하는 동안 하는 일을 적는 줄. 그 아래로 물길이 있다.
 const ABOVE: f32 = 97.0;
-const ITEMS: Rect = rect(16.0, 172.0, W - 32.0, 212.0);
-const ROW: f32 = 50.0;
-const REGULAR: Rect = rect(16.0, 394.0, W - 32.0, 58.0);
-const PAGING: Rect = rect(16.0, 462.0, W - 32.0, 58.0);
-const LINKS: Rect = rect(16.0, 532.0, (W - 40.0) / 2.0, 34.0);
+const ITEMS: Rect = rect(16.0, 172.0, W - 32.0, 196.0);
+const ROW: f32 = 46.0;
+/// 알아서 정리하는 두 줄
+const REGULAR: Rect = rect(16.0, 378.0, W - 32.0, 104.0);
+const PAGING: Rect = rect(16.0, 492.0, W - 32.0, 56.0);
+const LINKS: Rect = rect(16.0, 558.0, (W - 40.0) / 2.0, 34.0);
 /// 비운 결과를 크게 보여 주는 시간. 비울 것이 남아 있으면 그 뒤에 단추가 돌아온다.
 const PROUD: u64 = 10_000;
 /// 알아서 정리하는 간격(날)
@@ -49,6 +50,9 @@ pub struct Clean {
     sure: bool,
     /// 방금 종류마다 비운 용량과, 남긴 것이 있으면 그 까닭
     said: Option<([u64; 4], String)>,
+    /// 부스트하면서 정리하는 중인지와, 마지막 부스트에서 비운 용량
+    along: bool,
+    pub also: u64,
 }
 
 impl Clean {
@@ -110,6 +114,11 @@ impl Clean {
         }
     }
 
+    /// 부스트하면서 임시 파일을 정리하는 중이면, 지금까지 비운 용량
+    pub fn alongside(&self) -> Option<u64> {
+        (self.sweeping && self.along).then(|| self.meter.freed(Kind::Temp))
+    }
+
     /// 고른 것들의 용량
     fn sum(&self) -> u64 {
         let of = |s: &Survey| Kind::ALL.iter().filter(|k| self.chosen(**k)).map(|k| s.of(*k)).sum();
@@ -119,11 +128,13 @@ impl Clean {
 
 impl App {
     pub fn clean_area(&self, c: Ctl) -> Rect {
-        let switch = |p: Rect, mid: f32| rect(p.x + p.w - 60.0, mid - 13.0, 44.0, 26.0);
+        let switch = |p: Rect, row: usize| rect(p.x + p.w - 60.0, mid(p, row) - 13.0, 44.0, 26.0);
         match c {
             Ctl::Sweep => rect(R - 116.0, 106.0, 116.0, 42.0),
-            Ctl::Pick(k) => switch(ITEMS, ITEMS.y + 6.0 + ROW * (k as usize as f32 + 0.5)),
-            Ctl::Tidy => switch(REGULAR, REGULAR.mid().1),
+            Ctl::Wait => rect(ITEMS.x + 78.0, mid(ITEMS, 0) - 20.0, 106.0, 22.0),
+            Ctl::Pick(k) => switch(ITEMS, k as usize),
+            Ctl::Along => switch(REGULAR, 0),
+            Ctl::Tidy => switch(REGULAR, 1),
             Ctl::Startup => LINKS,
             Ctl::Storage => rect(LINKS.x + LINKS.w + 8.0, LINKS.y, LINKS.w, LINKS.h),
             _ => rect(0.0, 0.0, 0.0, 0.0),
@@ -134,7 +145,7 @@ impl App {
         self.sheet == Sheet::Clean
             && match c {
                 Ctl::Sweep => !self.clean.busy() && self.clean.result().is_none() && self.clean.sum() > 0,
-                Ctl::Pick(_) => !self.clean.busy(),
+                Ctl::Pick(_) | Ctl::Wait => !self.clean.busy(),
                 _ => true,
             }
     }
@@ -146,6 +157,17 @@ impl App {
                 self.clean.chosen[k as usize] ^= true;
                 self.clean.said = None; // 더 비울지 다시 고른다
                 self.animate();
+            }
+            Ctl::Wait => {
+                let wait = self.s.wait.next();
+                self.s.wait = wait;
+                self.clean.survey = self.clean.survey.map(|s| s.after(wait));
+                self.clean.said = None;
+                self.changed();
+            }
+            Ctl::Along => {
+                self.s.along = !self.s.along;
+                self.changed();
             }
             Ctl::Tidy => {
                 self.s.tidy = !self.s.tidy;
@@ -209,7 +231,7 @@ impl App {
 
     pub fn weighed(&mut self, survey: Survey, round: u32) {
         if round == self.clean.round {
-            self.clean.survey = Some(survey);
+            self.clean.survey = Some(survey.after(self.s.wait));
             self.clean.weighing = false;
             self.redraw();
         }
@@ -221,22 +243,43 @@ impl App {
         (c.round, c.meter, c.began) = (c.round + 1, meter.clone(), sys::awake_ms());
         c.cost = c.survey.as_ref().and_then(|s| s.cost(&kinds));
         (c.jobs, c.lane) = (kinds.clone(), Lane::new(c.cost.is_some()));
-        self.behind(move || News::Swept(sweep(&kinds, quiet, &meter), quiet));
+        let wait = self.s.wait;
+        self.behind(move || News::Swept(sweep(&kinds, wait, quiet, &meter), quiet));
         if self.open() {
             self.animate();
+        }
+    }
+
+    /// 부스트하고 나서 임시 파일도 정리한다. 알아서 부스트할 때는 자주 돌 수 있어서 하루에 한 번만 한다.
+    pub fn sweep_along(&mut self, by_timer: bool) {
+        self.clean.also = 0;
+        let today = Some(sys::today());
+        if self.s.along && !self.clean.sweeping && !(by_timer && self.s.along_on == today) {
+            if by_timer {
+                self.s.along_on = today;
+                self.changed();
+            }
+            self.sweep(vec![Kind::Temp], by_timer);
+            self.clean.along = true;
         }
     }
 
     pub fn swept(&mut self, done: Vec<(Kind, Swept)>, quiet: bool) {
         hooks::log(&format!("swept {done:?}"));
         self.clean.sweeping = false;
+        let along = std::mem::take(&mut self.clean.along);
+        if along {
+            // 오래 걸렸어도 결과를 볼 수 있게, 부스트가 이제 끝난 것으로 친다
+            self.clean.also = done.iter().map(|d| d.1.freed).sum();
+            self.boosted_at = sys::awake_ms();
+        }
         self.clean.lane.landing = self.sheet == Sheet::Clean && self.open();
         self.clean.weighed_at = Some(sys::awake_ms());
         // 다시 재는 데 몇 초가 걸리기도 해서, 결과부터 알리고 뒤에서 잰다
         if let Some(s) = &mut self.clean.survey {
             s.less(&done);
         }
-        self.weigh(quiet);
+        self.weigh(quiet || along);
         let tried = |kind| done.iter().any(|d| d.0 == kind);
         // 브라우저가 켜져 있으면 캐시를 쥐고 있다
         let browser = done.iter().any(|d| d.0 == Kind::Browser && d.1.busy > 0);
@@ -249,7 +292,8 @@ impl App {
         for (kind, swept) in &done {
             freed[*kind as usize] = swept.freed;
         }
-        self.clean.said = Some((freed, left));
+        // 부스트하다가 비울 것이 없었던 것까지 알리지는 않는다
+        self.clean.said = (!along || self.clean.also > 0).then_some((freed, left));
         // 하나만 정리했는데 날짜를 적으면, 알아서 정리할 때 나머지까지 함께 미뤄진다
         if Kind::SAFE.into_iter().all(tried) {
             self.s.tidied = Some(sys::today());
@@ -312,9 +356,7 @@ impl App {
         }
 
         g.fill(ITEMS, 18.0, t.panel);
-        let all = c
-            .survey
-            .map_or("7일 넘게 안 쓴 것만".into(), |s| format!("7일 넘게 안 쓴 것만 · 전체 {}", size(s.temp)));
+        let all = c.survey.map_or("전체 용량을 재는 중…".into(), |s| format!("전체 {}", size(s.temp)));
         for (k, about) in [
             (Kind::Temp, all.as_str()),
             (Kind::Reports, "앱이 멈췄을 때 남은 것, 7일 지난 것만"),
@@ -335,10 +377,14 @@ impl App {
             g.text(&value, rect(a.x - 12.0 - w, a.y, w + 2.0, a.h), Font::Label, Align::Left, ink);
             self.draw_switch(g, Ctl::Pick(k), self.knobs[7 + k as usize]);
         }
+        self.draw_wait(g);
 
         g.fill(REGULAR, 18.0, t.panel);
+        let along = "직접 누를 때마다, 알아서 할 때는 하루 한 번";
+        self.draw_item(g, mid(REGULAR, 0), "부스트할 때 임시 파일도 정리", (along, t.sub));
+        self.draw_switch(g, Ctl::Along, self.knobs[14]);
         let plan = plan(self.s.tidy, self.s.tidied, sys::today());
-        self.draw_item(g, REGULAR.mid().1, &format!("{EVERY}일마다 알아서 정리"), (&plan, t.sub));
+        self.draw_item(g, mid(REGULAR, 1), &format!("{EVERY}일마다 알아서 정리"), (&plan, t.sub));
         self.draw_switch(g, Ctl::Tidy, self.knobs[11]);
 
         g.fill(PAGING, 18.0, t.panel);
@@ -367,9 +413,10 @@ impl App {
         let (foot, color) = match &c.said {
             _ if c.sure => ("휴지통에 든 것까지 지워요. 되돌릴 수 없어요", t.bad),
             Some((_, left)) if !c.busy() && !left.is_empty() => (left.as_str(), t.text),
+            _ if self.s.wait == Wait::Hour => ("열려 있거나 1시간 안에 쓴 파일은 건드리지 않아요", t.sub),
             _ => ("쓰는 중인 파일은 건드리지 않아요", t.sub),
         };
-        g.text(foot, rect(0.0, 582.0, W, 20.0), Font::Small, Align::Center, color);
+        g.text(foot, rect(0.0, 602.0, W, 20.0), Font::Small, Align::Center, color);
     }
 
     /// 이름과, 그 아래의 작은 설명. `mid` 는 두 줄의 가운데 높이.
@@ -377,6 +424,24 @@ impl App {
         let x = ITEMS.x + 16.0;
         g.text(name, rect(x, mid - 20.0, 240.0, 22.0), Font::Body, Align::Left, self.theme.text);
         g.text(about, rect(x, mid + 0.5, 300.0, 19.0), Font::Small, Align::Left, ink);
+    }
+
+    /// 임시 파일의 기준. 누를 때마다 다음 것으로 바뀐다.
+    fn draw_wait(&self, g: &Gfx) {
+        let (t, c, a) = (&self.theme, Ctl::Wait, self.area(Ctl::Wait));
+        let name = match self.s.wait {
+            Wait::Hour => "쓰는 중만 빼고",
+            Wait::Day => "하루 지난 것만",
+            Wait::Week => "7일 지난 것만",
+        };
+        let (back, ink) = match (self.enabled(c), self.hover == Some(c)) {
+            (false, _) => (t.chip_off, t.off),
+            (true, false) => (t.chip, t.blue_text),
+            (true, true) => (t.chip_hot, t.blue_text),
+        };
+        g.fill(a, a.h / 2.0, back);
+        g.text(name, rect(a.x, a.y, a.w - 12.0, a.h), Font::Label, Align::Center, ink);
+        chevron(g, (a.x + a.w - 11.0, a.mid().1), 0.8, ink);
     }
 
     fn draw_sweep(&self, g: &Gfx) {
@@ -390,6 +455,11 @@ impl App {
         self.draw_button(g, Ctl::Sweep, back);
         g.text(words, a, Font::Strong, Align::Center, WHITE);
     }
+}
+
+/// 묶어 놓은 줄에서 `row` 번째 줄의 가운데 높이
+fn mid(panel: Rect, row: usize) -> f32 {
+    panel.y + 6.0 + ROW * (row as f32 + 0.5)
 }
 
 fn name(kind: Kind) -> &'static str {

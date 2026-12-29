@@ -48,7 +48,7 @@ impl App {
             Ctl::Tab(_) => self.tab_area(c),
             Ctl::Now | Ctl::ToServers | Ctl::ToSettings => self.home_area(c),
             Ctl::Visit(_) | Ctl::Halt(_) => self.servers_area(c),
-            Ctl::Sweep | Ctl::Pick(_) | Ctl::Tidy | Ctl::Startup | Ctl::Storage => self.clean_area(c),
+            c if c.cleans() => self.clean_area(c),
             Ctl::Value(Field::Threshold) => rect(R - 152.0, self.line_y() - 16.0, 152.0, 32.0),
             Ctl::Pet(_) | Ctl::Tint(_) | Ctl::Size(_) | Ctl::Back => self.looks_area(c),
             Ctl::Widget if self.sheet == Sheet::Looks => self.looks_area(c),
