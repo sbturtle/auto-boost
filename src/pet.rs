@@ -571,6 +571,26 @@ mod tests {
         assert_eq!(spots[..4], [-38.5, 9.0, -16.0, -8.0]);
     }
 
+    #[test]
+    fn 종이배의_돛과_몸통_사이가_비지_않는다() {
+        const SIDE: i32 = 256;
+        // 어둡거나 밝은 색은 둘레도 그린다
+        for tint in [None, Some(0x1F2A44), Some(0xFFFFFF)] {
+            let look = Look { pet: Pet::Boat, tint, own: None };
+            let draw = |g: &Gfx| {
+                draw_still(g, look, (32.0, 40.0), (1.0, 1.0), true);
+                Ok(())
+            };
+            let pixels = Gfx::new().unwrap().pixels((SIDE, SIDE), 384, draw).unwrap();
+            let solid = |x: i32, y: i32| pixels[((y * SIDE + x) * 4 + 3) as usize] == 255;
+            // 돛이 있는 자리를 위에서 물에 닿는 곳까지 훑는다. 1 이 4 픽셀이다.
+            for x in 128 - 28..128 + 28 {
+                let top = (0..SIDE).find(|y| solid(x, *y)).unwrap();
+                assert!(top < 160 - 16 && (top..160).all(|y| solid(x, y)), "{tint:?} {x} {top}");
+            }
+        }
+    }
+
     /// 실행 파일의 아이콘을 가로세로 1024 픽셀로 그린다. `assets/make_icons.py` 가 부른다.
     #[test]
     #[ignore]
