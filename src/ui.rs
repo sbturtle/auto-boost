@@ -553,12 +553,16 @@ impl App {
     }
 
     fn save(&self) -> bool {
+        self.save_or_retry(1_000)
+    }
+
+    fn save_or_retry(&self, retry_ms: u32) -> bool {
         let saved = self.s.save();
         if saved {
             self.stop_timer(SAVE);
         } else {
             hooks::log("save failed");
-            self.timer(SAVE, 1_000);
+            self.timer(SAVE, retry_ms);
         }
         saved
     }
@@ -902,8 +906,10 @@ impl App {
             }
             Ctl::Language(language) => {
                 self.s.language = language;
+                // 제거 창을 바로 열어도 새 언어를 읽도록 먼저 저장한다. 잠겨 있으면 평소 저장 시점에 다시 쓴다.
+                self.save_or_retry(500);
                 self.refresh_language();
-                self.changed();
+                self.animate();
             }
             Ctl::Quiet => {
                 self.s.method = Method::Quiet;
