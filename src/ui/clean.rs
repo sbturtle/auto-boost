@@ -542,6 +542,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paging_text_fits_the_description() {
+        for lang in [Lang::Ko, Lang::En] {
+            let g = Gfx::new(lang).unwrap();
+            for text in [lang.paging_full(), lang.paging_off_about(), lang.paging_about()] {
+                assert!(g.width(text, Font::Small) <= 300.0, "{text} ({})", g.width(text, Font::Small));
+            }
+        }
+    }
+
+    #[test]
     fn temp_label_and_filter_fit_between_name_and_size() {
         for lang in [Lang::Ko, Lang::En] {
             let g = Gfx::new(lang).unwrap();

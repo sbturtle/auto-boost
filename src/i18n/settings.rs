@@ -3,10 +3,10 @@ use crate::update::Version;
 
 messages! {
     check_every: "마다 확인" => "Check every",
-    quiet_for: "동안 안 넘으면" => "below limit → every",
+    quiet_for: "동안 안 넘으면" => "within limit → every",
     interval: "마다" => "",
-    stop_later: "더 안 넘으면 끄기" => "more below limit → turn off",
-    stop_after: "동안 안 넘으면 끄기" => "below limit → turn off",
+    stop_later: "더 안 넘으면 끄기" => "more within limit → turn off",
+    stop_after: "동안 안 넘으면 끄기" => "within limit → turn off",
     minute_unit: "분" => "min",
     boost_method: "부스트 방법" => "Boost method",
     quiet_about: "창 없이 바로 정리해요" => "Runs in the background",

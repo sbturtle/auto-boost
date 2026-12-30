@@ -902,8 +902,10 @@ impl App {
             }
             Ctl::Language(language) => {
                 self.s.language = language;
+                // 바로 실행한 제거 프로그램도 새 언어를 읽도록 먼저 저장한다. 실패하면 save가 재시도한다.
+                self.save();
                 self.refresh_language();
-                self.changed();
+                self.animate();
             }
             Ctl::Quiet => {
                 self.s.method = Method::Quiet;
