@@ -5,6 +5,7 @@
 
 use crate::apps::{helper, owner, parent, root, Names, Owner};
 use crate::hooks;
+use crate::i18n::names;
 use crate::process::{command, everyone, folder, marked, path_of, ports, seconds_since, Place, Port, Process, Running};
 use crate::sys::near;
 use crate::win;
@@ -124,9 +125,9 @@ const PROGRAMS: [(&str, &str, Shape); 24] = [
 const CLUES: [(&str, &str, Shape); 24] = [
     ("org.gradle.launcher.daemon", "Gradle", Tool),
     ("org.jetbrains.kotlin.daemon", "Kotlin", Tool),
-    ("org.jetbrains.jps", "IntelliJ 빌드", Tool),
+    ("org.jetbrains.jps", names::IDEA_BUILD, Tool),
     ("org.jetbrains.idea.maven", "Maven", Tool),
-    ("org.eclipse.jdt.ls", "Java 언어 서버", Tool),
+    ("org.eclipse.jdt.ls", names::JAVA_SERVER, Tool),
     ("org.apache.catalina", "Tomcat", Web),
     ("org.springframework", "Spring", Web),
     ("-dspring", "Spring", Web),
@@ -145,14 +146,14 @@ const CLUES: [(&str, &str, Shape); 24] = [
     ("flask run", "Flask", Web),
     ("streamlit run", "Streamlit", Web),
     ("jupyter", "Jupyter", Web),
-    ("http.server", "파일 서버", Web),
+    ("http.server", names::FILE_SERVER, Web),
 ];
 
 /// Docker 와 WSL 안에서 켠 것은 이 프로그램들이 대신 포트를 연다
 const RELAYS: [(&str, &str, By); 3] = [
-    ("com.docker.backend", "Docker 컨테이너", By::Docker),
-    ("wslrelay", "WSL 안의 서버", By::Wsl),
-    ("wslhost", "WSL 안의 서버", By::Wsl),
+    ("com.docker.backend", names::DOCKER, By::Docker),
+    ("wslrelay", names::WSL, By::Wsl),
+    ("wslhost", names::WSL, By::Wsl),
 ];
 
 /// 어디에나 있어서 이것만으로는 어떤 프로젝트인지 알 수 없는 폴더 이름
@@ -349,8 +350,8 @@ const MARKS: [(&str, &str); 6] = [
     ("ORCA_TERMINAL_HANDLE=", "Orca"),
     ("CLAUDECODE=", "Claude Code"),
     ("CODEX_CI=", "Codex"),
-    ("TERM_PROGRAM=vscode", "코드 편집기"),
-    ("TERMINAL_EMULATOR=JetBrains", "JetBrains 편집기"),
+    ("TERM_PROGRAM=vscode", names::EDITOR),
+    ("TERMINAL_EMULATOR=JetBrains", names::JETBRAINS),
 ];
 
 fn marked_by(pid: u32) -> By {

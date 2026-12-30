@@ -17,6 +17,16 @@ const SAYS: Rect = rect(L + 64.0, 102.0, R - L - 64.0, 54.0);
 const ABOVE: f32 = 97.0;
 const ITEMS: Rect = rect(16.0, 172.0, W - 32.0, 196.0);
 const ROW: f32 = 46.0;
+const ITEM_LABEL: f32 = ITEMS.x + 16.0;
+
+/// 임시 파일 이름이 끝나는 곳과 용량 사이에 기준 단추를 둔다.
+fn wait_area(lang: Lang) -> Rect {
+    let offset = match lang {
+        Lang::Ko => 62.0,
+        Lang::En => 82.0,
+    };
+    rect(ITEM_LABEL + offset, mid(ITEMS, 0) - 20.0, 106.0, 22.0)
+}
 /// 알아서 정리하는 두 줄
 const REGULAR: Rect = rect(16.0, 378.0, W - 32.0, 104.0);
 const PAGING: Rect = rect(16.0, 492.0, W - 32.0, 56.0);
@@ -102,20 +112,25 @@ impl Clean {
     }
 
     /// 지금 하는 일
-    fn doing(&self) -> String {
+    fn doing(&self, lang: Lang) -> String {
         if !self.busy() {
-            return "비울 것을 살펴보는 중".into();
+            return lang.scanning().into();
         }
         let (kind, erasing) = self.meter.now();
-        format!("{} {}", name(kind), if erasing { "비우는 중" } else { "살펴보는 중" })
+        let item = name(lang, kind);
+        if erasing {
+            lang.cleaning(item)
+        } else {
+            lang.checking(item)
+        }
     }
 
     /// 지금까지 한 만큼
-    fn so_far(&self) -> String {
+    fn so_far(&self, lang: Lang) -> String {
         match (self.lane.freed as u64, self.meter.looked()) {
             (0, 0) => String::new(),
-            (0, files) => format!("{}개 확인", commas(files)),
-            (freed, _) => format!("{} 비움", size(freed)),
+            (0, files) => lang.checked(&commas(files)),
+            (freed, _) => lang.cleared(&size(freed)),
         }
     }
 
@@ -136,7 +151,7 @@ impl App {
         let switch = |p: Rect, row: usize| rect(p.x + p.w - 60.0, mid(p, row) - 13.0, 44.0, 26.0);
         match c {
             Ctl::Sweep => rect(R - 116.0, 106.0, 116.0, 42.0),
-            Ctl::Wait => rect(ITEMS.x + 78.0, mid(ITEMS, 0) - 20.0, 106.0, 22.0),
+            Ctl::Wait => wait_area(self.lang),
             Ctl::Pick(k) => switch(ITEMS, k as usize),
             Ctl::Along => switch(REGULAR, 0),
             Ctl::Tidy => switch(REGULAR, 1),
@@ -302,8 +317,8 @@ impl App {
         let browser = done.iter().any(|d| d.0 == Kind::Browser && d.1.busy > 0);
         let left = match done.iter().map(|d| d.1.busy).sum::<usize>() {
             0 => String::new(),
-            _ if browser => "브라우저를 닫으면 캐시도 비울 수 있어요".into(),
-            n => format!("쓰는 중인 {n}개는 남겼어요"),
+            _ if browser => self.lang.browser_busy().into(),
+            n => self.lang.left_in_use(n),
         };
         let mut freed = [0; 4];
         for (kind, swept) in &done {
@@ -353,24 +368,29 @@ impl App {
 
     pub fn draw_clean(&self, g: &Gfx) {
         let (t, c) = (&self.theme, &self.clean);
-        let free = sys::free_space().map(|(drive, free)| format!("{drive} 드라이브에 {} 남았어요", size(free)));
+        let free = sys::free_space().map(|(drive, free)| self.lang.drive_space(drive, &size(free)));
         let free = free.unwrap_or_default();
         let done = c.result();
         if c.working() {
-            g.text(&c.doing(), rect(L, ABOVE, 240.0, 24.0), Font::Head, Align::Left, t.text);
-            g.text(&c.so_far(), rect(R - 120.0, ABOVE + 1.0, 120.0, 24.0), Font::Label, Align::Right, t.blue_text);
+            g.text(&c.doing(self.lang), rect(L, ABOVE, 240.0, 24.0), Font::Head, Align::Left, t.text);
+            g.text(
+                &c.so_far(self.lang),
+                rect(R - 120.0, ABOVE + 1.0, 120.0, 24.0),
+                Font::Label,
+                Align::Right,
+                t.blue_text,
+            );
             let _ = self.draw_lane(g, &c.lane);
         } else if let Some(freed) = done.map(|d| d.iter().sum::<u64>()) {
             self.draw_host(g, SAYS, true);
-            let words =
-                if freed > 0 { format!("{} 비웠어요", size(freed)) } else { "비울 것이 없었어요".into() };
+            let words = if freed > 0 { self.lang.freed(&size(freed)) } else { self.lang.nothing_cleared().into() };
             let inside = rect(SAYS.x + 14.0, SAYS.y + 3.0, SAYS.w - 28.0, 28.0);
             g.text(&words, inside, Font::Result, Align::Left, t.blue_text);
             g.text(&free, rect(inside.x, SAYS.y + 29.0, inside.w, 19.0), Font::Small, Align::Left, t.sub);
         } else {
             let head = match c.sum() {
-                0 => "비울 것이 없어요".to_string(),
-                sum => format!("{} 비울 수 있어요", size(sum)),
+                0 => self.lang.nothing_to_clear().to_string(),
+                sum => self.lang.can_free(&size(sum)),
             };
             g.text(&head, rect(L, 105.0, 220.0, 24.0), Font::Head, Align::Left, t.text);
             g.text(&free, rect(L, 129.0, 224.0, 20.0), Font::Small, Align::Left, t.sub);
@@ -378,21 +398,21 @@ impl App {
         }
 
         g.fill(ITEMS, 18.0, t.panel);
-        let all = c.survey.map_or("전체 용량을 재는 중…".into(), |s| format!("전체 {}", size(s.temp)));
+        let all = c.survey.map_or(self.lang.measuring_total().into(), |s| self.lang.total(&size(s.temp)));
         for (k, about) in [
             (Kind::Temp, all.as_str()),
-            (Kind::Reports, "앱이 멈췄을 때 남은 것, 7일 지난 것만"),
-            (Kind::Browser, "로그인과 방문 기록은 그대로예요"),
-            (Kind::Bin, "비우면 되돌릴 수 없어요"),
+            (Kind::Reports, self.lang.reports_about()),
+            (Kind::Browser, self.lang.browser_about()),
+            (Kind::Bin, self.lang.bin_about()),
         ] {
             let a = self.area(Ctl::Pick(k));
-            self.draw_item(g, a.mid().1, name(k), (about, t.sub));
+            self.draw_item(g, a.mid().1, name(self.lang, k), (about, t.sub));
             // 비우는 동안에는 비운 만큼 줄어든다
             let freed = if c.sweeping { c.meter.freed(k) } else { 0 };
             let left = c.survey.map(|s| s.of(k).saturating_sub(freed));
             // 방금 비웠으면 원래 없던 것과 다르게 적는다
             let emptied = freed > 0 || c.said.as_ref().is_some_and(|s| s.0[k as usize] > 0);
-            let none = if emptied { "비움" } else { "없음" };
+            let none = if emptied { self.lang.emptied() } else { self.lang.none() };
             let value = left.map_or("…".into(), |left| if left == 0 { none.into() } else { size(left) });
             let ink = if c.chosen(k) && left.is_some_and(|left| left > 0) { t.blue_text } else { t.sub };
             let w = g.width(&value, Font::Label);
@@ -402,29 +422,27 @@ impl App {
         self.draw_wait(g);
 
         g.fill(REGULAR, 18.0, t.panel);
-        let along = "직접 누를 때마다, 알아서 할 때는 하루 한 번";
-        self.draw_item(g, mid(REGULAR, 0), "부스트할 때 임시 파일도 정리", (along, t.sub));
+        let along = self.lang.along_about();
+        self.draw_item(g, mid(REGULAR, 0), self.lang.along(), (along, t.sub));
         self.draw_switch(g, Ctl::Along, self.knobs[14]);
-        let plan = plan(self.s.tidy, self.s.tidied, sys::today());
-        self.draw_item(g, mid(REGULAR, 1), &format!("{EVERY}일마다 알아서 정리"), (&plan, t.sub));
+        let plan = plan(self.lang, self.s.tidy, self.s.tidied, sys::today());
+        self.draw_item(g, mid(REGULAR, 1), &self.lang.schedule(EVERY), (&plan, t.sub));
         self.draw_switch(g, Ctl::Tidy, self.knobs[11]);
 
         g.fill(PAGING, 18.0, t.panel);
-        let name = |size_of: u64| format!("페이징 파일 {}", size(size_of));
+        let name = |size_of: u64| self.lang.paging_size(&size(size_of));
         let (name, about) = match sys::paging() {
-            None => ("페이징 파일".to_string(), ("지금은 크기를 알 수 없어요", t.sub)),
-            Some(p) if p.size == 0 => {
-                ("페이징 파일 꺼짐".to_string(), ("메모리가 모자라면 앱이 꺼질 수 있어요. 켜 두세요", t.bad))
-            }
+            None => (self.lang.paging().to_string(), (self.lang.paging_unknown(), t.sub)),
+            Some(p) if p.size == 0 => (self.lang.paging_off().to_string(), (self.lang.paging_off_about(), t.bad)),
             Some(p) if p.promised >= 90.0 => {
                 // 껐다 켜면 Windows 는 속의 메모리를 그대로 이어 쓸 수 있다(빠른 시작). 다시 시작해야 모두 비워진다.
-                (name(p.size), ("메모리 한도에 가까워요. 앱을 닫거나 PC를 다시 시작해 주세요", t.bad))
+                (name(p.size), (self.lang.paging_full(), t.bad))
             }
-            Some(p) => (name(p.size), ("메모리가 모자랄 때 써요. 그대로 두는 것이 좋아요", t.sub)),
+            Some(p) => (name(p.size), (self.lang.paging_about(), t.sub)),
         };
         self.draw_item(g, PAGING.mid().1, &name, about);
 
-        for (c, name) in [(Ctl::Startup, "시작할 때 켜지는 앱"), (Ctl::Storage, "Windows 저장소 설정")] {
+        for (c, name) in [(Ctl::Startup, self.lang.startup()), (Ctl::Storage, self.lang.storage())] {
             let a = self.area(c);
             g.fill(a, 11.0, if self.hover == Some(c) { t.chip_hot } else { t.chip });
             let (w, (x, y)) = (g.width(name, Font::Label), a.mid());
@@ -433,17 +451,17 @@ impl App {
         }
 
         let (foot, color) = match &c.said {
-            _ if c.sure => ("휴지통에 든 것까지 지워요. 되돌릴 수 없어요", t.bad),
+            _ if c.sure => (self.lang.bin_confirm(), t.bad),
             Some((_, left)) if !c.busy() && !left.is_empty() => (left.as_str(), t.text),
-            _ if self.s.wait == Wait::Hour => ("열려 있거나 1시간 안에 쓴 파일은 건드리지 않아요", t.sub),
-            _ => ("쓰는 중인 파일은 건드리지 않아요", t.sub),
+            _ if self.s.wait == Wait::Hour => (self.lang.keep_recent(), t.sub),
+            _ => (self.lang.keep_busy(), t.sub),
         };
         g.text(foot, rect(0.0, 602.0, W, 20.0), Font::Small, Align::Center, color);
     }
 
     /// 이름과, 그 아래의 작은 설명. `mid` 는 두 줄의 가운데 높이.
     fn draw_item(&self, g: &Gfx, mid: f32, name: &str, (about, ink): (&str, crate::gfx::Color)) {
-        let x = ITEMS.x + 16.0;
+        let x = ITEM_LABEL;
         g.text(name, rect(x, mid - 20.0, 240.0, 22.0), Font::Body, Align::Left, self.theme.text);
         g.text(about, rect(x, mid + 0.5, 300.0, 19.0), Font::Small, Align::Left, ink);
     }
@@ -452,9 +470,9 @@ impl App {
     fn draw_wait(&self, g: &Gfx) {
         let (t, c, a) = (&self.theme, Ctl::Wait, self.area(Ctl::Wait));
         let name = match self.s.wait {
-            Wait::Hour => "쓰는 중만 빼고",
-            Wait::Day => "하루 지난 것만",
-            Wait::Week => "7일 지난 것만",
+            Wait::Hour => self.lang.wait_hour(),
+            Wait::Day => self.lang.wait_day(),
+            Wait::Week => self.lang.wait_week(),
         };
         let (back, ink) = match (self.enabled(c), self.hover == Some(c)) {
             (false, _) => (t.chip_off, t.off),
@@ -470,10 +488,10 @@ impl App {
         let (t, a) = (&self.theme, self.area(Ctl::Sweep));
         if !self.enabled(Ctl::Sweep) {
             g.fill(a, 21.0, t.chip_off);
-            return g.text("정리하기", a, Font::Strong, Align::Center, t.off);
+            return g.text(self.lang.clean_now(), a, Font::Strong, Align::Center, t.off);
         }
         let (words, back) =
-            if self.clean.sure { ("정말 비울까요?", rgb(0xD93A2B)) } else { ("정리하기", t.blue) };
+            if self.clean.sure { (self.lang.confirm_clean(), rgb(0xD93A2B)) } else { (self.lang.clean_now(), t.blue) };
         self.draw_button(g, Ctl::Sweep, back);
         g.text(words, a, Font::Strong, Align::Center, WHITE);
     }
@@ -484,12 +502,12 @@ fn mid(panel: Rect, row: usize) -> f32 {
     panel.y + 6.0 + ROW * (row as f32 + 0.5)
 }
 
-fn name(kind: Kind) -> &'static str {
+fn name(lang: Lang, kind: Kind) -> &'static str {
     match kind {
-        Kind::Temp => "임시 파일",
-        Kind::Reports => "오류 기록",
-        Kind::Browser => "브라우저 캐시",
-        Kind::Bin => "휴지통",
+        Kind::Temp => lang.temp(),
+        Kind::Reports => lang.reports(),
+        Kind::Browser => lang.browser(),
+        Kind::Bin => lang.recycle(),
     }
 }
 
@@ -509,19 +527,34 @@ fn next(last: Option<Date>, today: Date) -> Option<Date> {
 }
 
 /// 알아서 정리하기 아래에 적는 설명
-fn plan(on: bool, last: Option<Date>, today: Date) -> String {
-    let day = |d: Date| format!("{}월 {}일", d.1, d.2);
+fn plan(lang: Lang, on: bool, last: Option<Date>, today: Date) -> String {
+    let day = |d: Date| lang.month_day(d.1, d.2);
     match (last, next(last, today)) {
-        (Some(last), Some(next)) if on => format!("지난번 {} · 다음 {}", day(last), day(next)),
-        _ if on => "임시 파일과 오류 기록만 · 곧 시작해요".into(),
-        (Some(last), _) => format!("임시 파일과 오류 기록만 · 지난번 {}", day(last)),
-        _ => "임시 파일과 오류 기록만".into(),
+        (Some(last), Some(next)) if on => lang.schedule_dates(&day(last), &day(next)),
+        _ if on => lang.clean_soon().into(),
+        (Some(last), _) => lang.last_clean(&day(last)),
+        _ => lang.clean_only().into(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_label_and_filter_fit_between_name_and_size() {
+        for lang in [Lang::Ko, Lang::En] {
+            let g = Gfx::new(lang).unwrap();
+            let button = wait_area(lang);
+            let label = g.width(name(lang, Kind::Temp), Font::Body);
+            assert!(label > 0.0 && ITEM_LABEL + label + 4.0 <= button.x, "{lang:?}: {label}");
+            for text in [lang.wait_hour(), lang.wait_day(), lang.wait_week()] {
+                assert!(g.width(text, Font::Label) + 20.0 <= button.w, "{text}");
+            }
+            let right = ITEMS.x + ITEMS.w - 60.0 - 12.0;
+            assert!(button.x + button.w + 6.0 + g.width("9999GB", Font::Label) <= right);
+        }
+    }
 
     #[test]
     fn 이레마다_정리한다() {
@@ -540,12 +573,20 @@ mod tests {
     }
 
     #[test]
+    fn english_cleanup_schedule() {
+        let last = Some(Date(2026, 12, 30));
+        assert_eq!(plan(Lang::En, true, last, Date(2027, 1, 1)), "Last Dec 30 · Next Jan 6");
+        assert_eq!(plan(Lang::En, false, last, Date(2027, 1, 1)), "Temp files and reports · Last Dec 30");
+        assert_eq!(name(Lang::En, Kind::Bin), "Recycle Bin");
+    }
+
+    #[test]
     fn 정리_계획을_알려_준다() {
         let (last, today) = (Some(Date(2026, 12, 30)), Date(2026, 12, 31));
-        assert_eq!(plan(true, last, today), "지난번 12월 30일 · 다음 1월 6일");
-        assert_eq!(plan(true, last, Date(2027, 1, 6)), "임시 파일과 오류 기록만 · 곧 시작해요");
-        assert_eq!(plan(true, None, today), "임시 파일과 오류 기록만 · 곧 시작해요");
-        assert_eq!(plan(false, last, today), "임시 파일과 오류 기록만 · 지난번 12월 30일");
-        assert_eq!(plan(false, None, today), "임시 파일과 오류 기록만");
+        assert_eq!(plan(Lang::Ko, true, last, today), "지난번 12월 30일 · 다음 1월 6일");
+        assert_eq!(plan(Lang::Ko, true, last, Date(2027, 1, 6)), "임시 파일과 오류 기록만 · 곧 시작해요");
+        assert_eq!(plan(Lang::Ko, true, None, today), "임시 파일과 오류 기록만 · 곧 시작해요");
+        assert_eq!(plan(Lang::Ko, false, last, today), "임시 파일과 오류 기록만 · 지난번 12월 30일");
+        assert_eq!(plan(Lang::Ko, false, None, today), "임시 파일과 오류 기록만");
     }
 }

@@ -1,0 +1,42 @@
+use super::Lang;
+
+messages! {
+    measuring: "재는 중…" => "Scanning…",
+    threshold: "넘으면 부스트" => "Boost above",
+    servers_link: "켜 둔 서버" => "Running servers",
+    none_running: "켜 둔 서버가 없어요" => "No servers running",
+    paused: "잠잠해서 쉬고 있어요" => "Paused after low usage",
+    auto_off: "자동 부스트가 꺼져 있어요" => "Auto-boost is off",
+    change: "바꾸기" => "Change",
+    quiet_work: "쓰지 않는 메모리를 돌려받고 있어요" => "Freeing unused memory",
+    manager_work: "PC Manager가 정리하고 있어요" => "PC Manager is boosting",
+    check_on_start: "켜면 바로 한 번 확인해요" => "Turn on to check right away.",
+    no_boost: "아직 부스트한 적이 없어요" => "No boosts yet",
+    busy: "부스트 중" => "Boosting",
+    until_check: "다음 확인까지" => "Next check in",
+    switched_off: "지금은 꺼져 있어요" => "Auto-boost is off",
+    most_memory: "지금 메모리를 많이 쓰는 앱" => "Top memory users",
+    no_apps: "켜 둔 앱이 없어요" => "No apps running",
+    temp_work: "임시 파일 정리 중…" => "Clearing temp files…",
+    no_more: "더 비울 것이 없었어요" => "Nothing to free",
+    close_apps: "안 쓰는 앱을 닫아 보세요" => "Try closing unused apps.",
+    button_missing: "부스트 버튼을 못 찾았어요" => "Boost button not found",
+    manager_missing: "PC Manager를 못 열었어요" => "Can't open PC Manager",
+    click_failed: "부스트 버튼을 못 눌렀어요" => "Can't click Boost",
+    boost_timeout: "눌렀는데 끝난 걸 못 봤어요" => "Boost didn't finish in time",
+}
+
+formats! {
+    memory_usage(used: f64, total: f64): "{total:.1}GB 중 {used:.1}GB 사용 중" => "{used:.1}GB of {total:.1}GB used",
+    cpu_temp(cpu: &str, temp: &str): "CPU {cpu} · 임시 파일 {temp}" => "CPU {cpu} · Temp files: {temp}",
+    server_count(n: usize): "켜 둔 서버 {n}개" => "Running servers · {n}",
+    every(n: u32): "{n}분마다 확인" => "Check every {n} min",
+    last_error(at: &str, reason: &str): "{at} 실패 · {reason}" => "{at} · {reason}",
+    last_boost(at: &str, before: f64, after: f64): "{at} 부스트 · {before:.1}% → {after:.1}%" => "{at} Boost · {before:.1}% → {after:.1}%",
+    auto_stopped(at: &str): "{at}에 스스로 껐어요" => "Auto-stopped at {at}",
+    temp_progress(size: &str): "임시 파일 {size} 비움…" => "Temp files · {size}…",
+    temp_done(size: &str): "임시 파일 {size} 비움" => "Temp files · {size}",
+    temp_freed(size: &str): "임시 파일 {size} 비웠어요" => "Temp files · {size} freed",
+    high_memory(after: f64): "부스트해도 메모리가 {after:.0}%예요" => "Memory still at {after:.0}% after boost",
+    top_apps(apps: &str): "{apps}를 쓰고 있어요. 안 쓰는 앱을 닫아 보세요" => "Top memory users: {apps}. Try closing unused apps.",
+}

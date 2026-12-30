@@ -31,7 +31,10 @@ const FRESH: u64 = 10_000;
 /// 이만큼 안쪽까지는 양옆 가장자리로 본다. 끌면 크기가 바뀐다.
 const EDGE: f32 = 8.0;
 /// 메뉴에서 고르는 크기(%)
-pub const SIZES: [(&str, u32); 4] = [("작게", 80), ("보통", 100), ("크게", 130), ("아주 크게", 160)];
+pub const SIZE_COUNT: usize = 4;
+pub fn sizes(lang: Lang) -> [(&'static str, u32); SIZE_COUNT] {
+    [(lang.small(), 80), (lang.normal(), 100), (lang.large(), 130), (lang.extra_large(), 160)]
+}
 /// 마우스를 올려 둔 채 가만히 있으면 물결도 멈추는 시간
 const LULL: Duration = Duration::from_secs(4);
 
@@ -133,12 +136,12 @@ pub struct Widget {
 
 impl Widget {
     /// 창 두 개를 숨긴 채로 만든다
-    pub fn new() -> Result<Self> {
+    pub fn new(lang: Lang) -> Result<Self> {
         const CLASS: &str = "AutoBoostWidget";
         win::register::<Card>(CLASS, CS_DBLCLKS, Cursor::Hand, false)?;
         let make = |extra: WINDOW_EX_STYLE, owner: Option<HWND>| {
             let extra = extra | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            let title = "비오리 위젯";
+            let title = lang.widget_title();
             win::create(win::New { class: CLASS, title, style: WS_POPUP, extra, at: (0, 0), size: (0, 0), owner })
         };
         // 카드의 주인을 그림자로 두어, 카드가 그림자에 덮이지 않게 한다
@@ -161,6 +164,12 @@ impl Widget {
             drawn: None,
             shaded: false,
         })
+    }
+
+    pub fn set_language(&mut self, lang: Lang) {
+        win::set_title(self.hwnd, lang.widget_title());
+        win::set_title(self.shade, lang.widget_title());
+        self.stale();
     }
 
     fn px(&self, v: f32) -> i32 {
@@ -567,7 +576,7 @@ impl App {
     }
 
     fn draw_shade(&mut self) {
-        let Some(g) = self.gfx.take().or_else(|| Gfx::new().ok()) else { return };
+        let Some(g) = self.gfx.take().or_else(|| Gfx::new(self.lang).ok()) else { return };
         let (w, mut b) = (&self.widget, None);
         let done = g.float(w.shade, &mut b, w.place(UNDER), w.dpi, |g| {
             g.shadow(rect(CARD.x - UNDER.x, CARD.y - UNDER.y, CARD.w, CARD.h), ROUND, SHADE, 0.34);
@@ -586,7 +595,7 @@ impl App {
         if !self.widget.shaded {
             self.draw_shade();
         }
-        let Some(g) = self.gfx.take().or_else(|| Gfx::new().ok()) else { return };
+        let Some(g) = self.gfx.take().or_else(|| Gfx::new(self.lang).ok()) else { return };
         let mut b = self.widget.buffer.take();
         let w = &self.widget;
         hooks::log("draw widget");
@@ -687,20 +696,20 @@ impl App {
     fn widget_line(&self) -> String {
         let now = sys::awake_ms();
         match (self.widget.hover, &self.last, &self.watch, &self.stopped_at) {
-            _ if self.widget.resizing() => format!("크기 {}%", self.s.widget_size),
-            (Some(Part::Hide), ..) => "위젯 숨기기".into(),
-            (Some(Part::Left | Part::Right), ..) => "끌어서 크기 조절".into(),
-            _ if self.boosting => "부스트하는 중…".into(),
-            (Some(Part::Boost), ..) => "지금 부스트".into(),
+            _ if self.widget.resizing() => self.lang.resizing(self.s.widget_size),
+            (Some(Part::Hide), ..) => self.lang.hide_widget().into(),
+            (Some(Part::Left | Part::Right), ..) => self.lang.resize().into(),
+            _ if self.boosting => self.lang.boosting().into(),
+            (Some(Part::Boost), ..) => self.lang.boost_now().into(),
             (_, Some((_, o)), ..) if now.saturating_sub(self.boosted_at) < FRESH => match o.error {
-                Some(_) => "부스트하지 못했어요".into(),
+                Some(_) => self.lang.boost_failed().into(),
                 // 위젯에는 자리가 좁아서 메모리만 적는다
-                None => home::result(home::freed(o, self.mem.total), None, 0).0,
+                None => home::result(self.lang, home::freed(o, self.mem.total), None, 0).0,
             },
             // 구석에서 초가 계속 바뀌면 눈에 거슬린다. 정확한 시간은 창에서 보인다.
-            (_, _, Some(w), _) => format!("{}분 뒤 확인", w.next.saturating_sub(now).div_ceil(MINUTE).max(1)),
-            (_, _, None, Some(at)) => format!("{at}에 껐어요"),
-            _ => "꺼져 있어요".into(),
+            (_, _, Some(w), _) => self.lang.check_in(w.next.saturating_sub(now).div_ceil(MINUTE).max(1)),
+            (_, _, None, Some(at)) => self.lang.stopped(at),
+            _ => self.lang.widget_off().into(),
         }
     }
 

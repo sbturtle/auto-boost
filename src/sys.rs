@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, MoveFileExW, MOVE_FILE_FLAGS};
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::Registry::*;
@@ -15,6 +16,11 @@ use windows::Win32::System::WindowsProgramming::{
     QueryUnbiasedInterruptTime, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+/// 날짜·숫자 형식과 별개인 Windows 표시 언어(LANGID).
+pub fn ui_language() -> u16 {
+    unsafe { GetUserDefaultUILanguage() }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Memory {

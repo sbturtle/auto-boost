@@ -201,7 +201,7 @@ impl Drop for Gfx {
 }
 
 impl Gfx {
-    pub fn new() -> Result<Self> {
+    pub fn new(lang: crate::i18n::Lang) -> Result<Self> {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let target = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
@@ -251,7 +251,10 @@ impl Gfx {
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
-                    w!("ko-KR"),
+                    match lang {
+                        crate::i18n::Lang::Ko => w!("ko-KR"),
+                        crate::i18n::Lang::En => w!("en-US"),
+                    },
                 )?;
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -648,6 +651,15 @@ mod tests {
     fn font_has_every_letter_on_screen() {
         let have = include_str!("../assets/font-glyphs.txt");
         let sources = [
+            include_str!("i18n.rs"),
+            include_str!("i18n/home.rs"),
+            include_str!("i18n/names.rs"),
+            include_str!("i18n/settings.rs"),
+            include_str!("i18n/clean.rs"),
+            include_str!("i18n/records.rs"),
+            include_str!("i18n/widget.rs"),
+            include_str!("i18n/servers.rs"),
+            include_str!("i18n/uninstall.rs"),
             include_str!("ui.rs"),
             include_str!("ui/page.rs"),
             include_str!("ui/view.rs"),

@@ -1,5 +1,17 @@
 # 바뀐 점
 
+## 1.8.0
+
+- 「설정 → 언어」에서 자동, 한국어, English 중 하나를 고를 수 있습니다. 선택하면 바로 바뀌고 다음 실행에도 유지됩니다.
+- 자동은 Windows 표시 언어가 한국어이면 한국어로, 그 외에는 영어로 표시합니다. 기존 설정과 앱 기록은 그대로 유지됩니다.
+- 본체와 위젯, 트레이 메뉴, 알림, 제거 프로그램에도 선택한 언어가 적용됩니다.
+
+### English
+
+- Biori now supports English and Korean. Go to **Settings → Language** to choose **System**, **한국어**, or **English**. Changes take effect immediately and are saved for the next launch.
+- **System** uses Korean when the Windows display language is Korean and English otherwise. Your existing settings and app history are preserved.
+- The widget, tray menu, notifications, and uninstaller also use your selected language.
+
 ## 1.7.1
 
 - 종이배의 돛과 몸통 사이로 배경이 비치던 빈칸을 없앴습니다. 위젯과 창, 아이콘에 모두 적용됩니다.

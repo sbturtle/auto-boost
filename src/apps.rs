@@ -2,13 +2,12 @@
 //!
 //! 작업 관리자에 보이는 이름은 대부분 앱이 뒤에서 켜 둔 부품이다. 부품은 그것을 켠 앱의 몫으로 센다.
 
+use crate::i18n::names::{EXPLORER, SECURITY, TERMINAL, TOOLS};
 use crate::process::{path_of, processes, written, Process};
 use crate::win;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// 주인을 알 수 없는 개발용 부품을 모아 부르는 이름
-const TOOLS: &str = "개발 도구";
 /// Windows 가 스스로 쓰는 몫. 사람이 쓴 앱이 아니어서 순위에는 넣지 않는다.
 pub const WINDOWS: &str = "Windows";
 
@@ -46,9 +45,9 @@ const PARTS: [&str; 7] = [
 
 /// 파일에 적힌 이름이 없거나 알아보기 어려운 것
 const NAMES: [(&str, &str); 8] = [
-    ("explorer", "파일 탐색기"),
-    ("windowsterminal", "터미널"),
-    ("msmpeng", "Windows 보안"),
+    ("explorer", EXPLORER),
+    ("windowsterminal", TERMINAL),
+    ("msmpeng", SECURITY),
     ("msedgewebview2", "Microsoft Edge"),
     ("onedrive.sync.service", "Microsoft OneDrive"),
     ("mspcmanager", "PC Manager"),

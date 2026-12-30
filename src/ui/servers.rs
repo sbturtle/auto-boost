@@ -168,8 +168,8 @@ impl App {
             let by = seen.servers.iter().find(|s| s.ports.contains(&port)).map(|s| &s.by);
             s.said = Some((
                 match by {
-                    Some(By::App(app)) => format!("{port}번이 다시 켜졌어요. {app}에서 꺼 주세요"),
-                    _ => format!("{port}번이 다시 켜졌어요. 처음 켠 곳에서 꺼 주세요"),
+                    Some(By::App(app)) => self.lang.restarted_by(port, self.lang.app_label(app)),
+                    _ => self.lang.restarted(port),
                 },
                 true,
             ));
@@ -211,10 +211,10 @@ impl App {
         s.stopping = None;
         let port = server.ports[0];
         match how {
-            Stopped::Done => s.said = Some((format!("{port}번 서버를 껐어요"), false)),
-            Stopped::Gone => s.said = Some((format!("{port}번은 이미 꺼져 있었어요"), false)),
+            Stopped::Done => s.said = Some((self.lang.server_stopped(port), false)),
+            Stopped::Gone => s.said = Some((self.lang.already_off(port), false)),
             Stopped::Back => s.back = Some(port),
-            Stopped::Denied => s.said = Some((format!("Windows가 막아서 {port}번을 끄지 못했어요"), true)),
+            Stopped::Denied => s.said = Some((self.lang.stop_denied(port), true)),
         }
         hooks::log(&format!("stopped {how:?}"));
         s.looked_at = 0;
@@ -254,14 +254,14 @@ impl App {
         if seen.servers.is_empty() {
             self.draw_no_server(g);
         } else {
-            let head = format!("켜져 있는 서버 {}개", seen.servers.len());
+            let head = self.lang.running(seen.servers.len());
             g.text(&head, rect(L, 102.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
             let about = match seen.hidden {
-                0 => "메모리를 많이 쓰는 순서예요".to_string(),
-                n => format!("앱 {n}개가 속에서 쓰는 것은 뺐어요"),
+                0 => self.lang.sorted().to_string(),
+                n => self.lang.hidden_apps(n),
             };
             let about = match s.count() {
-                Some((_, used)) if used > 0 => format!("모두 합쳐 {} · {about}", size(used)),
+                Some((_, used)) if used > 0 => self.lang.server_total(&size(used), &about),
                 _ => about,
             };
             g.text(&about, rect(L, 126.0, 330.0, 20.0), Font::Small, Align::Left, t.sub);
@@ -275,12 +275,10 @@ impl App {
             }
         }
         let (foot, color) = match (&s.sure, &s.stopping, &s.said) {
-            (Some(_), ..) => ("저장하지 않은 작업이 있으면 사라져요".to_string(), t.bad),
-            (_, Some(s), _) => (format!("{}번 서버를 끄는 중이에요", s.ports[0]), t.sub),
+            (Some(_), ..) => (self.lang.unsaved_work().to_string(), t.bad),
+            (_, Some(s), _) => (self.lang.stopping_port(s.ports[0]), t.sub),
             (.., Some((words, bad))) => (words.clone(), if *bad { t.bad } else { t.blue_text }),
-            _ if seen.servers.iter().any(|s| s.link.is_some()) => {
-                ("포트를 누르면 브라우저로 열려요".to_string(), t.sub)
-            }
+            _ if seen.servers.iter().any(|s| s.link.is_some()) => (self.lang.port_hint().to_string(), t.sub),
             _ => return,
         };
         let w = g.width(&foot, Font::Label).min(W - 32.0);
@@ -302,7 +300,7 @@ impl App {
         };
         g.text(&s.ports[0].to_string(), port, Font::Strong, Align::Center, ink);
         if s.ports.len() > 1 {
-            let more = format!("외 {}개", s.ports.len() - 1);
+            let more = self.lang.more_ports(s.ports.len() - 1);
             g.text(&more, rect(port.x, port.y + 31.0, port.w, 16.0), Font::Axis, Align::Center, t.sub);
         }
 
@@ -315,16 +313,18 @@ impl App {
         let end = right - if used.is_empty() { 0.0 } else { g.width(&used, Font::Label) + 8.0 };
         g.text(&used, rect(right - 80.0, card.y + 9.0, 80.0, 22.0), Font::Label, Align::Right, ink);
         // 이름을 다 적고도 자리가 남으면 옆에 종류를 적는다
-        let kind = s.kind.map(|k| (k, g.width(k, Font::Small)));
-        let named = g.width(&s.name, Font::Name) + 1.0;
-        g.name(&s.name, rect(x, card.y + 9.0, named.min(end - x), 22.0), Font::Name, t.text);
+        let kind = s.kind.map(|k| self.lang.server_label(k)).map(|k| (k, g.width(k, Font::Small)));
+        // 프로젝트 폴더를 찾았으면 그 이름은 번역하지 않는다.
+        let name = if s.kind.is_some() { &s.name } else { self.lang.server_label(&s.name) };
+        let named = g.width(name, Font::Name) + 1.0;
+        g.name(name, rect(x, card.y + 9.0, named.min(end - x), 22.0), Font::Name, t.text);
         if let Some((kind, _)) = kind.filter(|(_, w)| x + named + 6.0 + w <= end) {
             g.text(kind, rect(x + named + 6.0, card.y + 10.0, end, 22.0), Font::Small, Align::Left, t.sub);
         }
-        g.name(&about(s), rect(x, card.y + 30.0, right - x, 19.0), Font::Label, t.sub);
+        g.name(&about(self.lang, s), rect(x, card.y + 30.0, right - x, 19.0), Font::Label, t.sub);
 
         if stopping {
-            return g.text("끄는 중", self.area(Ctl::Halt(i)), Font::Label, Align::Center, t.sub);
+            return g.text(self.lang.stopping(), self.area(Ctl::Halt(i)), Font::Label, Align::Center, t.sub);
         }
         if !s.can_stop() {
             return;
@@ -332,7 +332,7 @@ impl App {
         let (c, asks) = (Ctl::Halt(i), self.asks(i));
         let (a, hot) = (self.area(c), self.hover == Some(c));
         let (words, ink) =
-            if asks { ("정말 끌까요?", t.bad) } else { ("끄기", if hot { t.bad } else { t.sub }) };
+            if asks { (self.lang.confirm_stop(), t.bad) } else { (self.lang.stop(), if hot { t.bad } else { t.sub }) };
         g.fill(a, 10.0, if asks { alpha(t.bad, if hot { 0.2 } else { 0.12 }) } else { t.well });
         g.text(words, a, Font::Label, Align::Center, if self.enabled(c) { ink } else { t.off });
     }
@@ -343,32 +343,32 @@ impl App {
         g.fill(rect(mid - 46.0, 303.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
         pet::draw_still(g, self.host(), (mid, 300.0), (-2.6, 2.6), true);
         let line = |y: f32, s: &str, font, c| g.text(s, rect(0.0, y, W, 24.0), font, Align::Center, c);
-        line(338.0, "켜져 있는 서버가 없어요", Font::Head, t.text);
-        line(368.0, "개발할 때 켠 로컬 서버와 데이터베이스가 여기에 나와요", Font::Small, t.sub);
-        line(388.0, "누가 켰는지 보고, 쓰지 않는 것은 바로 끌 수 있어요", Font::Small, t.sub);
+        line(338.0, self.lang.no_servers(), Font::Head, t.text);
+        line(368.0, self.lang.server_intro(), Font::Small, t.sub);
+        line(388.0, self.lang.server_intro_more(), Font::Small, t.sub);
     }
 }
 
 /// 이름 아래에 적는 한 줄: 켠 곳과, 켜진 지 얼마나 됐는지
-fn about(s: &Server) -> String {
+fn about(lang: Lang, s: &Server) -> String {
     let by = match &s.by {
-        By::App(app) => format!("{app}에서 켬"),
-        By::Shell => "명령 창에서 켬".into(),
-        By::Windows => "Windows가 켬".into(),
-        By::Unknown => "켠 곳은 알 수 없어요".into(),
-        By::Service => "Windows 서비스".into(),
-        By::Docker => "Docker에서 끌 수 있어요".into(),
-        By::Wsl => "WSL에서 끌 수 있어요".into(),
+        By::App(app) => lang.started_by(lang.app_label(app)),
+        By::Shell => lang.shell().into(),
+        By::Windows => lang.windows().into(),
+        By::Unknown => lang.unknown().into(),
+        By::Service => lang.service().into(),
+        By::Docker => lang.docker().into(),
+        By::Wsl => lang.wsl().into(),
     };
-    format!("{by} · {}", ago(s.age))
+    format!("{by} · {}", ago(lang, s.age))
 }
 
-fn ago(seconds: u64) -> String {
+fn ago(lang: Lang, seconds: u64) -> String {
     match seconds / 60 {
-        0 => "방금".into(),
-        m @ 1..60 => format!("{m}분째"),
-        m @ 60..1440 => format!("{}시간째", m / 60),
-        m => format!("{}일째", m / 1440),
+        0 => lang.just_now().into(),
+        m @ 1..60 => lang.uptime_minutes(m),
+        m @ 60..1440 => lang.uptime_hours(m / 60),
+        m => lang.uptime_days(m / 1440),
     }
 }
 
@@ -389,9 +389,13 @@ mod tests {
             age: 59,
             memory: None,
         };
-        assert_eq!(about(&s), "IntelliJ IDEA에서 켬 · 방금");
+        assert_eq!(about(Lang::Ko, &s), "IntelliJ IDEA에서 켬 · 방금");
         (s.by, s.age) = (By::Service, 60 * 60 * 25);
-        assert_eq!(about(&s), "Windows 서비스 · 1일째");
-        assert_eq!((ago(60).as_str(), ago(3_599).as_str(), ago(3_600).as_str()), ("1분째", "59분째", "1시간째"));
+        assert_eq!(about(Lang::Ko, &s), "Windows 서비스 · 1일째");
+        assert_eq!(about(Lang::En, &s), "Windows service · 1d");
+        assert_eq!(
+            (ago(Lang::Ko, 60).as_str(), ago(Lang::Ko, 3_599).as_str(), ago(Lang::Ko, 3_600).as_str()),
+            ("1분째", "59분째", "1시간째")
+        );
     }
 }

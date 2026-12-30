@@ -35,7 +35,29 @@ pub enum Method {
 pub struct Outcome {
     pub before: f64,
     pub after: f64,
-    pub error: Option<&'static str>,
+    pub error: Option<BoostError>,
+}
+
+/// 언어를 바꿔도 마지막 부스트 결과를 새 언어로 보여 줄 수 있게 원인만 보관한다.
+#[derive(Clone, Copy)]
+pub enum BoostError {
+    Open,
+    Find,
+    Click,
+    Timeout,
+    Test(&'static str),
+}
+
+impl BoostError {
+    pub fn message(self, lang: crate::i18n::Lang) -> &'static str {
+        match self {
+            Self::Open => lang.manager_missing(),
+            Self::Find => lang.button_missing(),
+            Self::Click => lang.click_failed(),
+            Self::Timeout => lang.boost_timeout(),
+            Self::Test(text) => text,
+        }
+    }
 }
 
 /// 끝날 때까지 기다리므로 별도 스레드에서 부른다.
@@ -45,7 +67,7 @@ pub fn run(method: Method, gentle: bool) -> Outcome {
     hooks::log("boost");
     if let Some((time, error)) = hooks::boost() {
         thread::sleep(time);
-        return Outcome { before, after: sys::memory().percent, error };
+        return Outcome { before, after: sys::memory().percent, error: error.map(BoostError::Test) };
     }
     let error = match method {
         Method::Quiet => {
@@ -145,13 +167,13 @@ fn wait<T>(limit: Duration, every: Duration, mut f: impl FnMut() -> Option<T>) -
     }
 }
 
-unsafe fn press(gentle: bool) -> Result<(), &'static str> {
+unsafe fn press(gentle: bool) -> Result<(), BoostError> {
     if gentle {
         // 타이핑 중에 포커스가 넘어가면 글자가 빠지므로 손이 멈출 때를 기다린다. 1분이 넘으면 그냥 진행한다.
         wait(Duration::from_secs(60), ms(200), || (sys::input_idle_ms() > 1_500).then_some(()));
     }
     let uia: IUIAutomation =
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|_| "부스트 버튼을 못 찾았어요")?;
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|_| BoostError::Find)?;
     let _guard = FocusGuard::start(GetForegroundWindow());
 
     let win = match manager_window() {
@@ -168,7 +190,7 @@ unsafe fn press(gentle: bool) -> Result<(), &'static str> {
             );
             let w =
                 wait(Duration::from_secs(15), ms(20), || manager_window().filter(|&w| IsWindowVisible(w).as_bool()))
-                    .ok_or("PC Manager를 못 열었어요")?;
+                    .ok_or(BoostError::Open)?;
             thread::sleep(ms(60));
             let _ = ShowWindow(w, SW_SHOWMINNOACTIVE);
             w
@@ -189,13 +211,13 @@ unsafe fn press(gentle: bool) -> Result<(), &'static str> {
         }
         b
     })
-    .ok_or("부스트 버튼을 못 찾았어요")?;
+    .ok_or(BoostError::Find)?;
 
     ready
         .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         .and_then(|p| p.Invoke())
-        .map_err(|_| "부스트 버튼을 못 눌렀어요")?;
-    wait(Duration::from_secs(25), ms(200), || button(&DONE)).map(|_| ()).ok_or("눌렀는데 끝난 걸 못 봤어요")
+        .map_err(|_| BoostError::Click)?;
+    wait(Duration::from_secs(25), ms(200), || button(&DONE)).map(|_| ()).ok_or(BoostError::Timeout)
 }
 
 unsafe fn find(
