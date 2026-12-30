@@ -1,7 +1,7 @@
 //! 위젯 꾸미기 화면. 설정에서 들어온다. 고르면 떠 있는 위젯과 창의 캐릭터가 바로 바뀐다.
 
 use super::view::{W, WHITE};
-use super::widget::SIZES;
+use super::widget::{sizes, SIZE_COUNT};
 use super::*;
 use crate::gfx::{alpha, mix, rect, rgb, Align, Font, Gfx, Rect};
 use crate::pet::{self, Look};
@@ -25,6 +25,12 @@ const BACK: Rect = rect(L - 8.0, 98.0, 124.0, 32.0);
 const TINTS: [Option<u32>; 7] =
     [None, Some(0xFFFFFF), Some(0xFF9EB5), Some(0xFFA45C), Some(0x8FD46B), Some(0x7CC7FF), Some(0xB79CFF)];
 pub const TINT_COUNT: usize = TINTS.len() + 1;
+
+#[derive(Clone, Copy)]
+pub enum PictureError {
+    Unreadable,
+    Unsaved,
+}
 
 /// 창을 띄워서 고르는 것
 #[derive(Clone, Copy, PartialEq)]
@@ -66,7 +72,7 @@ impl App {
                 rect(PICK + step * i as f32, TINT_Y - 14.0, 28.0, 28.0)
             }
             Ctl::Size(i) => {
-                let w = SIZE_AT.w / SIZES.len() as f32;
+                let w = SIZE_AT.w / SIZE_COUNT as f32;
                 rect(SIZE_AT.x + w * i as f32, SIZE_AT.y, w, SIZE_AT.h)
             }
             Ctl::Back => BACK,
@@ -93,7 +99,7 @@ impl App {
                 Some(tint) => self.s.tint = *tint,
                 None => return self.ask(Ask::Tint),
             },
-            Ctl::Size(i) => return self.choose_size(SIZES[i].1),
+            Ctl::Size(i) => return self.choose_size(sizes(self.lang)[i].1),
             _ => return,
         }
         self.dress();
@@ -122,8 +128,8 @@ impl App {
                 }
                 self.dress();
             }
-            Taken::Unreadable => self.trouble = Some("이 그림은 열지 못했어요. 다른 그림을 골라 주세요"),
-            Taken::Unsaved => self.trouble = Some("그림을 저장하지 못했어요. 한 번 더 골라 주세요"),
+            Taken::Unreadable => self.trouble = Some(PictureError::Unreadable),
+            Taken::Unsaved => self.trouble = Some(PictureError::Unsaved),
         }
         self.redraw();
         self.switch_if_idle();
@@ -142,40 +148,46 @@ impl App {
             g.fill(BACK, 12.0, t.panel);
         }
         page::chevron(g, (L + 4.0, BACK.mid().1 + 0.5), -1.0, t.text);
-        g.text("위젯 꾸미기", rect(L + 16.0, 102.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
+        g.text(self.lang.customize_widget(), rect(L + 16.0, 102.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
         for p in Pet::ALL {
             self.draw_tile(g, p);
         }
 
         let note = match self.taking {
-            Some(_) => Some(("그림을 가져오는 중이에요", t.sub)),
-            None => self.trouble.map(|words| (words, t.bad)),
+            Some(_) => Some((self.lang.loading_image(), t.sub)),
+            None => self.trouble.map(|error| {
+                let message = match error {
+                    PictureError::Unreadable => self.lang.unreadable(),
+                    PictureError::Unsaved => self.lang.unsaved(),
+                };
+                (message, t.bad)
+            }),
         };
         let label = |y: f32, s: &str| g.text(s, rect(L, y - 15.0, 44.0, 30.0), Font::Body, Align::Left, t.text);
         if self.s.pet.color().is_some() {
-            label(TINT_Y, "색");
+            label(TINT_Y, self.lang.color());
             self.draw_tints(g);
         } else {
             let usual = match self.s.pet {
-                Pet::Own => "「내 그림」을 다시 누르면 다른 그림을 고를 수 있어요",
-                _ => "캐릭터 없이 물만 보여요",
+                Pet::Own => self.lang.choose_again(),
+                _ => self.lang.water_only(),
             };
             let (words, ink) = note.unwrap_or((usual, t.sub));
             g.text(words, rect(L, TINT_Y - 15.0, R - L, 30.0), Font::Small, Align::Left, ink);
         }
 
-        label(SIZE_AT.y + SIZE_AT.h / 2.0, "크기");
+        label(SIZE_AT.y + SIZE_AT.h / 2.0, self.lang.size());
         g.fill(SIZE_AT, 11.0, t.well);
-        for (i, (name, size)) in SIZES.into_iter().enumerate() {
+        for (i, (name, size)) in sizes(self.lang).into_iter().enumerate() {
             self.draw_choice(g, Ctl::Size(i), name, self.s.widget_size == size);
         }
 
         g.fill(SHOW, 18.0, t.panel);
         let name = rect(SHOW.x + 16.0, SHOW.y, 200.0, SHOW.h);
-        g.text("작은 위젯 보이기", name, Font::Body, Align::Left, t.text);
+        g.text(self.lang.show_widget(), name, Font::Body, Align::Left, t.text);
         self.draw_switch(g, Ctl::Widget, self.knobs[5]);
         let note = note.filter(|_| self.s.pet.color().is_some());
-        let (words, ink) = note.unwrap_or(("위젯의 양옆을 끌어도 크기를 바꿀 수 있어요", t.sub));
+        let (words, ink) = note.unwrap_or((self.lang.resize_hint(), t.sub));
         g.text(words, rect(0.0, 542.0, W, 20.0), Font::Small, Align::Center, ink);
     }
 
@@ -213,7 +225,7 @@ impl App {
             }
         }
         let ink = if chosen { t.blue_text } else { t.sub };
-        g.text(p.name(), rect(a.x, a.y + 70.0, a.w, 20.0), Font::Label, Align::Center, ink);
+        g.text(p.name(self.lang), rect(a.x, a.y + 70.0, a.w, 20.0), Font::Label, Align::Center, ink);
     }
 
     fn draw_tints(&self, g: &Gfx) {
@@ -252,13 +264,13 @@ impl App {
 pub fn choose(hwnd: HWND, what: usize) {
     let Some(first) = app(|a| {
         let first = !std::mem::replace(&mut a.menu_open, true);
-        first.then(|| (a.s.tint.or(a.s.pet.color()).unwrap_or(0), a.palette))
+        first.then(|| (a.s.tint.or(a.s.pet.color()).unwrap_or(0), a.palette, a.lang))
     }) else {
         return;
     };
-    let Some((now, mut palette)) = first else { return }; // 이미 고르는 중
+    let Some((now, mut palette, lang)) = first else { return }; // 이미 고르는 중
     if what == Ask::Picture as usize {
-        if let Some(path) = picture::choose(hwnd) {
+        if let Some(path) = picture::choose(hwnd, lang) {
             app(|a| {
                 a.taking = Some(true);
                 a.behind(move || News::Picture(picture::take(&path)));

@@ -158,7 +158,8 @@ mod tests {
     use crate::picture::Picture;
 
     fn swimmer(pet: Pet, size: usize, calm: bool) -> Swimmer {
-        Swimmer::new(&Gfx::new().unwrap(), Look { pet, tint: None, own: None }, size, calm).unwrap()
+        Swimmer::new(&Gfx::new(crate::i18n::Lang::Ko).unwrap(), Look { pet, tint: None, own: None }, size, calm)
+            .unwrap()
     }
 
     /// 왼쪽 가장자리에서 물이 찬 줄의 수. 캐릭터도 번개도 여기까지는 오지 않는다.
@@ -194,7 +195,7 @@ mod tests {
 
     #[test]
     fn 캐릭터마다_그림이_다르고_물을_따라_오르내린다() {
-        let g = Gfx::new().unwrap();
+        let g = Gfx::new(crate::i18n::Lang::Ko).unwrap();
         let at = |percent, who: &Swimmer| paint(24, true, Level { percent, over: false }, Some(who));
         let nobody = Swimmer { size: 24, looks: [(); 2].map(|_| vec![0; 96 * 96 * 4]) };
         let mut all = vec![at(42, &nobody)];
@@ -219,7 +220,7 @@ mod tests {
 
     #[test]
     fn 내_그림은_아주_길쭉해도_보인다() {
-        let g = Gfx::new().unwrap();
+        let g = Gfx::new(crate::i18n::Lang::Ko).unwrap();
         for (w, h) in [(256, 16), (256, 64), (64, 64), (16, 256)] {
             let file = [&(w as u32).to_le_bytes()[..], &(h as u32).to_le_bytes(), &[200, 0, 200, 255].repeat(w * h)];
             let own = Picture::parse(&file.concat());

@@ -3,6 +3,7 @@
 use crate::boost::Method;
 use crate::clean::Wait;
 use crate::hooks;
+use crate::i18n::Language;
 use crate::pet::Pet;
 use crate::rules::{Field, Rules};
 use crate::sys::Date;
@@ -14,6 +15,7 @@ pub const WIDGET_SIZE: RangeInclusive<u32> = 70..=200;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Settings {
+    pub language: Language,
     /// 사용자가 마지막으로 고른 켬/끔. 오래 잠잠해서 자동으로 꺼진 것은 여기에 남기지 않는다.
     pub on: bool,
     pub rules: Rules,
@@ -61,6 +63,7 @@ pub fn write(p: &Path, data: &[u8]) -> bool {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            language: Language::Auto,
             on: false,
             rules: Rules::default(),
             method: Method::Quiet,
@@ -111,6 +114,7 @@ impl Settings {
             self.widget_size, self.pet.key(), self.record, self.gauge, self.warn, self.tidy,
             self.wait.key(),
         );
+        s += &format!("language={}\n", self.language.key());
         if self.told {
             s += &format!("boost_temp={}\n", self.along);
         }
@@ -164,6 +168,9 @@ impl Settings {
                 ("boost_temp", Ok(b)) => (s.along, s.told) = (b, true),
                 _ => {}
             }
+            if k == "language" {
+                s.language = Language::parse(v);
+            }
             if k == "method" {
                 s.method = if v == "pc-manager" { Method::PcManager } else { Method::Quiet };
             }
@@ -213,6 +220,7 @@ mod tests {
             stop_after: 90,
         };
         let mut s = Settings {
+            language: Language::English,
             on: true,
             rules,
             method: Method::PcManager,
@@ -246,6 +254,21 @@ mod tests {
         let off = Settings::parse("boost_temp = false");
         assert_eq!((off.along, off.told), (false, true));
         assert_eq!(Settings::parse(&off.format()), off);
+    }
+
+    #[test]
+    fn language_is_optional_and_independent_of_boost_settings() {
+        for (value, want) in [
+            ("", Language::Auto),
+            ("language=fr", Language::Auto),
+            ("language = ko", Language::Korean),
+            ("language=en", Language::English),
+        ] {
+            let s = Settings::parse(&format!("threshold=75\nboost_temp=false\n{value}"));
+            assert_eq!(s.language, want);
+            assert_eq!((s.rules.threshold, s.told, s.along), (75, true, false));
+            assert_eq!(Settings::parse(&s.format()), s);
+        }
     }
 
     #[test]

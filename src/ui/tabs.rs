@@ -35,11 +35,11 @@ impl App {
             let ink = if here { t.blue_text } else { t.sub };
             icon(g, s, (a.mid().0 - 10.0, a.y + 5.0), ink);
             let name = match s {
-                Sheet::Home => "홈",
-                Sheet::Servers => "서버",
-                Sheet::Clean => "정리",
-                Sheet::Records => "기록",
-                Sheet::Settings | Sheet::Looks => "설정",
+                Sheet::Home => self.lang.tab_home(),
+                Sheet::Servers => self.lang.tab_servers(),
+                Sheet::Clean => self.lang.tab_clean(),
+                Sheet::Records => self.lang.tab_records(),
+                Sheet::Settings | Sheet::Looks => self.lang.settings(),
             };
             g.text(name, rect(a.x, a.y + 27.0, a.w, 18.0), Font::Tiny, Align::Center, ink);
         }

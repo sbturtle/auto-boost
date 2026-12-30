@@ -21,6 +21,7 @@ use crate::boost::{self, Method, Outcome};
 use crate::clean::{Kind, Survey, Swept};
 use crate::gfx::{Buffer, Gfx, Rect};
 use crate::hooks;
+use crate::i18n::{Lang, Language};
 use crate::icon::Level;
 use crate::pet::{Actor, Look, Pet};
 use crate::picture::{Picture, Taken};
@@ -85,6 +86,7 @@ enum Ctl {
     Slow,
     Stop,
     Now,
+    Language(Language),
     Quiet,
     Manager,
     Widget,
@@ -148,7 +150,7 @@ fn controls() -> impl Iterator<Item = Ctl> {
     let clean = [Ctl::Sweep, Ctl::Wait].into_iter().chain(Kind::ALL.map(Ctl::Pick));
     let clean = clean.chain([Ctl::Along, Ctl::Tidy, Ctl::Startup, Ctl::Storage]);
     let page = [By::Time, By::Memory, By::Cpu].map(Ctl::Rank).into_iter().chain([Ctl::Erase, Ctl::Record]);
-    let options = [
+    let options = Language::ALL.map(Ctl::Language).into_iter().chain([
         Ctl::Value(Field::Every),
         Ctl::Value(Field::SlowAfter),
         Ctl::Value(Field::SlowEvery),
@@ -157,9 +159,9 @@ fn controls() -> impl Iterator<Item = Ctl> {
         Ctl::Stop,
         Ctl::Quiet,
         Ctl::Manager,
-    ];
+    ]);
     let looks = Pet::ALL.map(Ctl::Pet).into_iter().chain((0..TINT_COUNT).map(Ctl::Tint));
-    let looks = looks.chain((0..widget::SIZES.len()).map(Ctl::Size));
+    let looks = looks.chain((0..widget::SIZE_COUNT).map(Ctl::Size));
     let last = [Ctl::Looks, Ctl::Widget, Ctl::Autostart, Ctl::Update, Ctl::Gauge, Ctl::Warn];
     let all = home.into_iter().chain(turn).chain(servers).chain(clean).chain(page).chain(options).chain(looks);
     all.chain(last).chain(Sheet::TABS.map(Ctl::Tab))
@@ -232,6 +234,7 @@ struct App {
     hwnd: HWND,
     dpi: u32,
     s: Settings,
+    lang: Lang,
     watch: Option<Watch>,
     /// 오래 잠잠해서 스스로 꺼진 시각
     stopped_at: Option<String>,
@@ -255,7 +258,7 @@ struct App {
     /// 고른 그림을 가져오는 중인지. 다 가져오면 바로 띄울지도 함께 둔다.
     taking: Option<bool>,
     /// 고른 그림을 쓰지 못한 까닭
-    trouble: Option<&'static str>,
+    trouble: Option<looks::PictureError>,
     /// 색 고르는 창에 있는 내 색 열여섯 칸
     palette: [COLORREF; 16],
     autostart: bool,
@@ -327,11 +330,12 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 }
 
 impl App {
-    fn new(hwnd: HWND, widget: Widget, dpi: u32, stopped_at: Option<String>) -> Self {
+    fn new(hwnd: HWND, widget: Widget, dpi: u32, stopped_at: Option<String>, s: Settings, lang: Lang) -> Self {
         let mut a = App {
             hwnd,
             dpi,
-            s: Settings::load(),
+            s,
+            lang,
             watch: None,
             stopped_at,
             boosting: false,
@@ -509,6 +513,19 @@ impl App {
         self.refresh_tray();
     }
 
+    fn refresh_language(&mut self) {
+        let lang = self.s.language.resolve();
+        if lang != self.lang {
+            self.lang = lang;
+            self.gfx = None;
+            win::set_title(self.hwnd, lang.app_name());
+            self.widget.set_language(lang);
+            self.refresh_widget(false);
+            self.refresh_tray();
+            self.redraw();
+        }
+    }
+
     fn changed(&mut self) {
         self.timer(SAVE, 500);
         self.animate();
@@ -640,7 +657,7 @@ impl App {
             News::Picture(p) => self.took(p),
             News::Servers(finder, seen) => self.saw_servers(*finder, seen),
             News::Stuck(after, top) => {
-                let (title, text) = home::warning(after, &top);
+                let (title, text) = home::warning(self.lang, after, &top);
                 self.tray.tell(&title, &text);
             }
             News::Eaters(finder, top) => self.saw_eaters(*finder, top),
@@ -680,12 +697,8 @@ impl App {
 
     fn refresh_tray(&mut self) {
         let on = self.watch.is_some();
-        let tip = format!(
-            "비오리 {}\n메모리 {:.0}% · {}% 넘으면 부스트",
-            if on { "켜짐" } else { "꺼짐" },
-            self.mem.percent,
-            self.s.rules.threshold
-        );
+        let state = if on { self.lang.on() } else { self.lang.off() };
+        let tip = self.lang.tray_tip(state, self.mem.percent, self.s.rules.threshold);
         let level = Level {
             percent: self.mem.percent.round().clamp(0.0, 100.0) as u8,
             over: self.mem.percent > self.s.rules.threshold as f64,
@@ -700,8 +713,8 @@ impl App {
     /// 부스트할 때 임시 파일도 지우게 된 것을 한 번 알린다. 알아서 부스트할 때는 알린 다음 날부터 지운다.
     /// 알릴 것이 남았으면 false.
     fn inform(&mut self) -> bool {
-        let text = "열려 있거나 1시간 안에 쓴 파일은 건드리지 않아요. 디스크 정리에서 끌 수 있어요";
-        if !self.s.told && self.tray.tell("이제 부스트할 때 임시 파일도 정리해요", text) {
+        let text = self.lang.temp_notice_body();
+        if !self.s.told && self.tray.tell(self.lang.temp_notice(), text) {
             (self.s.told, self.s.along_on) = (true, Some(sys::today()));
             self.changed();
         }
@@ -717,7 +730,7 @@ impl App {
 
     /// 트레이와 작업 표시줄의 아이콘을 고른 캐릭터로 바꾼다
     fn change_icons(&mut self) {
-        let g = self.gfx.take().or_else(|| Gfx::new().ok());
+        let g = self.gfx.take().or_else(|| Gfx::new(self.lang).ok());
         let (pet, own) = (self.s.pet, self.own.as_ref());
         // 그림이 없어졌으면 화면에서처럼 비오리가 대신한다
         let look = host(Look { pet, tint: self.s.tint, own });
@@ -886,6 +899,11 @@ impl App {
             Ctl::Stop => {
                 self.s.rules.stop_on = !self.s.rules.stop_on;
                 self.rules_changed(false);
+            }
+            Ctl::Language(language) => {
+                self.s.language = language;
+                self.refresh_language();
+                self.changed();
             }
             Ctl::Quiet => {
                 self.s.method = Method::Quiet;
@@ -1133,7 +1151,9 @@ impl App {
     fn paint(&mut self) {
         let room = win::inside(self.hwnd);
         win::paint(self.hwnd, |dc, dirty| {
-            let (Some(g), true) = (self.gfx.take().or_else(|| Gfx::new().ok()), room.right > 0) else { return };
+            let (Some(g), true) = (self.gfx.take().or_else(|| Gfx::new(self.lang).ok()), room.right > 0) else {
+                return;
+            };
             let mut b = self.buffer.take();
             let done = g.paint(dc, &mut b, (dirty, (room.right, room.bottom)), self.dpi, |g| self.draw(g));
             if let Err(e) = &done {
@@ -1155,10 +1175,12 @@ impl App {
 // ---------------------------------------------------------------- 창
 
 pub fn run(in_tray: bool, stopped_at: Option<String>) -> Result<()> {
+    let settings = Settings::load();
+    let lang = settings.language.resolve();
     win::register::<Main>(CLASS, WNDCLASS_STYLES(0), Cursor::Arrow, true)?;
     let hwnd = win::create(win::New {
         class: CLASS,
-        title: "비오리",
+        title: lang.app_name(),
         style: WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         extra: WINDOW_EX_STYLE(0),
         at: (CW_USEDEFAULT, CW_USEDEFAULT),
@@ -1167,7 +1189,7 @@ pub fn run(in_tray: bool, stopped_at: Option<String>) -> Result<()> {
     })?;
     win::no_ime(hwnd); // 숫자만 받는다
     win::frameless(hwnd);
-    let new = App::new(hwnd, Widget::new()?, dpi_of(hwnd), stopped_at);
+    let new = App::new(hwnd, Widget::new(lang)?, dpi_of(hwnd), stopped_at, settings, lang);
     APP.with(|a| *a.borrow_mut() = Some(new));
     match_theme(hwnd);
     if !in_tray {
@@ -1326,26 +1348,26 @@ fn size(dpi: u32) -> (i32, i32) {
 
 /// 트레이 아이콘이나 위젯(`from`)을 오른쪽 단추로 눌렀을 때
 fn menu(hwnd: HWND, from: HWND) {
-    let Some((on, busy, widget, size, false)) = app(|a| {
+    let Some((on, busy, widget, size, lang, false)) = app(|a| {
         let now = a.update == Update::Switching;
-        (a.watch.is_some(), a.boosting, a.s.widget, a.s.widget_size, now)
+        (a.watch.is_some(), a.boosting, a.s.widget, a.s.widget_size, a.lang, now)
     }) else {
         return;
     };
     let (Some(m), Some(sizes)) = (win::Menu::new(), win::Menu::new()) else { return };
     let check = |on: bool| if on { MF_CHECKED } else { MF_STRING };
     let gray = |on: bool| if on { MF_GRAYED } else { MF_STRING };
-    for (i, (name, percent)) in widget::SIZES.into_iter().enumerate() {
+    for (i, (name, percent)) in widget::sizes(lang).into_iter().enumerate() {
         sizes.add(check(percent == size), SIZE_ID + i, &format!("{name}\t{percent}%"));
     }
-    m.add(MF_STRING, 1, if on { "끄기" } else { "켜기" });
-    m.add(gray(busy), 2, "지금 부스트");
-    m.add(MF_STRING, 3, "비오리 열기");
+    m.add(MF_STRING, 1, if on { lang.turn_off() } else { lang.turn_on() });
+    m.add(gray(busy), 2, lang.boost_now());
+    m.add(MF_STRING, 3, lang.open_app());
     m.line();
-    m.add(check(widget), 5, "작은 위젯 보이기");
-    m.fold(gray(!widget), "위젯 크기", sizes);
-    m.add(MF_STRING, 6, "위젯 꾸미기");
-    m.add(MF_STRING, 4, "프로그램 끝내기");
+    m.add(check(widget), 5, lang.show_widget());
+    m.fold(gray(!widget), lang.widget_size(), sizes);
+    m.add(MF_STRING, 6, lang.customize_widget());
+    m.add(MF_STRING, 4, lang.quit());
     m.bold(3);
     let at = win::mouse();
     // 이 창을 앞으로 가져와야 메뉴 밖을 눌렀을 때 메뉴가 닫힌다
@@ -1376,7 +1398,7 @@ fn menu(hwnd: HWND, from: HWND) {
             app(|a| a.turn_to(Sheet::Looks));
         }
         id if id >= SIZE_ID => {
-            app(|a| a.choose_size(widget::SIZES[id - SIZE_ID].1));
+            app(|a| a.choose_size(widget::sizes(lang)[id - SIZE_ID].1));
         }
         _ => {
             app(|a| a.switch_if_idle());
@@ -1571,6 +1593,7 @@ fn window(m: &Message) -> Option<LRESULT> {
         WM_SETTINGCHANGE => {
             app(|a| {
                 a.theme = Theme::load();
+                a.refresh_language();
                 a.widget.stale();
                 a.animate();
                 a.fit_widget(); // 작업 표시줄을 옮겼을 때도 이 메시지가 온다

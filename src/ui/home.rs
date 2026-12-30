@@ -78,21 +78,21 @@ impl App {
         self.draw_now(g);
         self.draw_eaters(g);
         let servers = match self.servers.count() {
-            None => ("켜 둔 서버".to_string(), "…".to_string()),
-            Some((0, _)) => ("켜 둔 서버가 없어요".into(), String::new()),
-            Some((n, used)) => (format!("켜 둔 서버 {n}개"), if used > 0 { size(used) } else { String::new() }),
+            None => (self.lang.servers_link().to_string(), "…".to_string()),
+            Some((0, _)) => (self.lang.none_running().into(), String::new()),
+            Some((n, used)) => (self.lang.server_count(n), if used > 0 { size(used) } else { String::new() }),
         };
         let every = match (&self.watch, &self.stopped_at) {
             (Some(w), _) => {
                 let r = &self.s.rules;
                 let slow = w.is_slow(sys::awake_ms(), r);
-                format!("{}분마다 확인", if slow { r.slow_every } else { r.every })
+                self.lang.every(if slow { r.slow_every } else { r.every })
             }
-            (None, Some(_)) => "잠잠해서 쉬고 있어요".into(),
-            _ => "자동 부스트가 꺼져 있어요".into(),
+            (None, Some(_)) => self.lang.paused().into(),
+            _ => self.lang.auto_off().into(),
         };
         self.draw_link(g, Ctl::ToServers, Sheet::Servers, &servers.0, &servers.1);
-        self.draw_link(g, Ctl::ToSettings, Sheet::Settings, &every, "바꾸기");
+        self.draw_link(g, Ctl::ToSettings, Sheet::Settings, &every, self.lang.change());
     }
 
     fn draw_now(&self, g: &Gfx) {
@@ -104,30 +104,33 @@ impl App {
         let fresh = sweeping.is_some() || sys::awake_ms().saturating_sub(self.boosted_at) < FRESH;
         match &self.last {
             _ if self.boosting => {
-                g.text("부스트하는 중…", head, Font::Head, Align::Left, t.text);
+                g.text(self.lang.boosting(), head, Font::Head, Align::Left, t.text);
                 line(
                     match self.s.method {
-                        Method::Quiet => "쓰지 않는 메모리를 돌려받고 있어요",
-                        Method::PcManager => "PC Manager가 정리하고 있어요",
+                        Method::Quiet => self.lang.quiet_work(),
+                        Method::PcManager => self.lang.manager_work(),
                     },
                     t.sub,
                 );
             }
             Some((_, o @ Outcome { error: None, .. })) if fresh => {
                 let big = rect(L, 282.0, 226.0, 28.0);
-                let (words, more) = result(freed(o, self.mem.total), sweeping, self.clean.also);
-                g.text(&words, big, Font::Result, Align::Left, t.blue_text);
+                let (words, more) = result(self.lang, freed(o, self.mem.total), sweeping, self.clean.also);
+                let font = if g.width(&words, Font::Result) > big.w { Font::Head } else { Font::Result };
+                g.text(&words, big, font, Align::Left, t.blue_text);
                 line(&format!("{:.1}% → {:.1}% · {more}", o.before, o.after), t.sub);
             }
             last => {
                 self.draw_next(g, head);
                 let (words, color) = match last {
                     None if self.watch.is_none() && self.stopped_at.is_none() => {
-                        ("켜면 바로 한 번 확인해요".to_string(), t.sub)
+                        (self.lang.check_on_start().to_string(), t.sub)
                     }
-                    None => ("아직 부스트한 적이 없어요".to_string(), t.sub),
-                    Some((at, Outcome { error: Some(e), .. })) => (format!("{at} 실패 · {e}"), t.bad),
-                    Some((at, o)) => (format!("{at} 부스트 · {:.1}% → {:.1}%", o.before, o.after), t.sub),
+                    None => (self.lang.no_boost().to_string(), t.sub),
+                    Some((at, Outcome { error: Some(e), .. })) => {
+                        (self.lang.last_error(at, e.message(self.lang)), t.bad)
+                    }
+                    Some((at, o)) => (self.lang.last_boost(at, o.before, o.after), t.sub),
                 };
                 line(&words, color);
             }
@@ -137,11 +140,11 @@ impl App {
         let (x, y) = a.mid();
         if self.boosting {
             g.fill(a, 21.0, t.chip);
-            return g.text("부스트 중", a, Font::Strong, Align::Center, t.blue_text);
+            return g.text(self.lang.busy(), a, Font::Strong, Align::Center, t.blue_text);
         }
         self.draw_button(g, Ctl::Now, t.blue);
         bolt(g, (x - 39.0, y), 15.0, WHITE);
-        g.text("지금 부스트", rect(x - 27.0, a.y, 80.0, a.h), Font::Strong, Align::Left, WHITE);
+        g.text(self.lang.boost_now(), rect(x - 27.0, a.y, 80.0, a.h), Font::Strong, Align::Left, WHITE);
     }
 
     /// 다음 확인까지 남은 시간이나 꺼진 까닭
@@ -151,11 +154,11 @@ impl App {
         let state = if let Some(w) = &self.watch {
             let s = w.next.saturating_sub(sys::awake_ms()).div_ceil(1000);
             time = Some(format!("{}:{:02}", s / 60, s % 60));
-            "다음 확인까지".to_string()
+            self.lang.until_check().to_string()
         } else if let Some(at) = &self.stopped_at {
-            format!("{at}에 스스로 껐어요")
+            self.lang.auto_stopped(at)
         } else {
-            "지금은 꺼져 있어요".to_string()
+            self.lang.switched_off().to_string()
         };
         g.text(&state, at, Font::Head, Align::Left, t.text);
         if let Some(time) = time {
@@ -167,10 +170,10 @@ impl App {
     fn draw_eaters(&self, g: &Gfx) {
         let t = &self.theme;
         let head = rect(L, 350.0, 300.0, 22.0);
-        g.text("지금 메모리를 많이 쓰는 앱", head, Font::Strong, Align::Left, t.text);
+        g.text(self.lang.most_memory(), head, Font::Strong, Align::Left, t.text);
         let Some(top) = &self.home.top else { return }; // 금방 끝나므로 기다리라고 알리지 않는다
         if top.is_empty() {
-            return g.text("켜 둔 앱이 없어요", rect(L, LIST, 300.0, 22.0), Font::Small, Align::Left, t.sub);
+            return g.text(self.lang.no_apps(), rect(L, LIST, 300.0, 22.0), Font::Small, Align::Left, t.sub);
         }
         let most = top[0].1.max(1) as f32;
         for (i, (name, used)) in top.iter().enumerate() {
@@ -184,7 +187,7 @@ impl App {
         let w = g.width(value, Font::Label);
         let ink = if i == 0 { t.blue_text } else { t.sub };
         g.text(&(i + 1).to_string(), rect(L, y, 16.0, 22.0), Font::Label, Align::Left, ink);
-        g.name(name, rect(L + 20.0, y, R - L - 32.0 - w, 22.0), Font::Name, t.text);
+        g.name(self.lang.app_label(name), rect(L + 20.0, y, R - L - 32.0 - w, 22.0), Font::Name, t.text);
         g.text(value, rect(R - w - 2.0, y, w + 2.0, 22.0), Font::Label, Align::Right, ink);
         let bar = rect(L + 20.0, y + 23.0, R - L - 20.0, 5.0);
         g.fill(bar, 2.5, t.well);
@@ -209,29 +212,29 @@ pub fn freed(o: &Outcome, total: u64) -> Option<u64> {
 }
 
 /// 부스트한 결과를 크게 적는 말과, 사용률 옆에 적는 말. 임시 파일은 정리하는 중(`now`)이거나 다 했다(`also`).
-pub fn result(freed: Option<u64>, now: Option<u64>, also: u64) -> (String, String) {
+pub fn result(lang: Lang, freed: Option<u64>, now: Option<u64>, also: u64) -> (String, String) {
     let small = match (now, also) {
-        (Some(0), _) => "임시 파일 정리 중…".into(),
-        (Some(n), _) => format!("임시 파일 {} 비움…", size(n)),
-        (None, n) if n > 0 && freed.is_some() => format!("임시 파일 {} 비움", size(n)),
-        _ => "방금".into(),
+        (Some(0), _) => lang.temp_work().into(),
+        (Some(n), _) => lang.temp_progress(&size(n)),
+        (None, n) if n > 0 && freed.is_some() => lang.temp_done(&size(n)),
+        _ => lang.just_now().into(),
     };
     let big = match freed {
-        Some(n) => format!("{} 비웠어요", size(n)),
-        None if now.is_none() && also > 0 => format!("임시 파일 {} 비웠어요", size(also)),
-        None => "더 비울 것이 없었어요".into(),
+        Some(n) => lang.freed(&size(n)),
+        None if now.is_none() && also > 0 => lang.temp_freed(&size(also)),
+        None => lang.no_more().into(),
     };
     (big, small)
 }
 
 /// 알아서 부스트해도 기준보다 높을 때의 알림. 제목과 내용이다.
-pub fn warning(after: f64, top: &[(String, u64)]) -> (String, String) {
-    let apps: Vec<_> = top.iter().map(|(name, used)| format!("{name} {}", size(*used))).collect();
+pub fn warning(lang: Lang, after: f64, top: &[(String, u64)]) -> (String, String) {
+    let apps: Vec<_> = top.iter().map(|(name, used)| format!("{} {}", lang.app_label(name), size(*used))).collect();
     let text = match apps.is_empty() {
-        true => "안 쓰는 앱을 닫아 보세요".into(),
-        false => format!("{}를 쓰고 있어요. 안 쓰는 앱을 닫아 보세요", apps.join(", ")),
+        true => lang.close_apps().into(),
+        false => lang.top_apps(&apps.join(", ")),
     };
-    (format!("부스트해도 메모리가 {after:.0}%예요"), text)
+    (lang.high_memory(after), text)
 }
 
 #[cfg(test)]
@@ -239,9 +242,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn english_results_and_alerts() {
+        let gb = 1 << 30;
+        assert_eq!(result(Lang::En, Some(gb), Some(0), 0), ("Freed 1.0GB".into(), "Clearing temp files…".into()));
+        assert_eq!(
+            warning(Lang::En, 85.2, &[("개발 도구".into(), gb)]).1,
+            "Top memory users: Developer tools 1.0GB. Try closing unused apps."
+        );
+        assert_eq!(boost::BoostError::Open.message(Lang::En), "Can't open PC Manager");
+    }
+
+    #[test]
     fn 함께_정리한_임시_파일도_알려_준다() {
         let (gb, told) = (1 << 30, |freed, now, also| {
-            let (big, small) = result(freed, now, also);
+            let (big, small) = result(Lang::Ko, freed, now, also);
             format!("{big} / {small}")
         });
         assert_eq!(told(Some(gb), Some(0), 0), "1.0GB 비웠어요 / 임시 파일 정리 중…");
@@ -255,14 +269,15 @@ mod tests {
 
     #[test]
     fn 비운_양을_알려_준다() {
-        let words = |before, after| result(freed(&Outcome { before, after, error: None }, 32 << 30), None, 0).0;
+        let words =
+            |before, after| result(Lang::Ko, freed(&Outcome { before, after, error: None }, 32 << 30), None, 0).0;
         assert_eq!(words(62.0, 57.0), "1.6GB 비웠어요");
         assert_eq!(words(62.0, 61.0), "328MB 비웠어요");
         // 거의 그대로거나 그사이 다른 앱이 더 썼을 때
         let top = [("크롬".to_string(), 4300 << 20), ("카카오톡".into(), 710 << 20)];
         let told = "크롬 4.2GB, 카카오톡 710MB를 쓰고 있어요. 안 쓰는 앱을 닫아 보세요";
-        assert_eq!(warning(82.4, &top), ("부스트해도 메모리가 82%예요".into(), told.into()));
-        assert_eq!(warning(82.4, &[]).1, "안 쓰는 앱을 닫아 보세요");
+        assert_eq!(warning(Lang::Ko, 82.4, &top), ("부스트해도 메모리가 82%예요".into(), told.into()));
+        assert_eq!(warning(Lang::Ko, 82.4, &[]).1, "안 쓰는 앱을 닫아 보세요");
         assert_eq!((words(62.0, 61.95), words(62.0, 70.0)), (words(1.0, 1.0), "더 비울 것이 없었어요".into()));
     }
 }

@@ -65,18 +65,18 @@ impl Pet {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(self, lang: crate::i18n::Lang) -> &'static str {
         match self {
-            Pet::Biori => "비오리",
-            Pet::Duck => "오리",
-            Pet::Penguin => "펭귄",
-            Pet::Frog => "개구리",
-            Pet::Cat => "고양이",
-            Pet::Whale => "고래",
-            Pet::Boat => "종이배",
-            Pet::Octopus => "문어",
-            Pet::Own => "내 그림",
-            Pet::None => "없음",
+            Pet::Biori => lang.app_name(),
+            Pet::Duck => lang.duck(),
+            Pet::Penguin => lang.penguin(),
+            Pet::Frog => lang.frog(),
+            Pet::Cat => lang.cat(),
+            Pet::Whale => lang.whale(),
+            Pet::Boat => lang.boat(),
+            Pet::Octopus => lang.octopus(),
+            Pet::Own => lang.own(),
+            Pet::None => lang.none(),
         }
     }
 
@@ -581,7 +581,7 @@ mod tests {
                 draw_still(g, look, (32.0, 40.0), (1.0, 1.0), true);
                 Ok(())
             };
-            let pixels = Gfx::new().unwrap().pixels((SIDE, SIDE), 384, draw).unwrap();
+            let pixels = Gfx::new(crate::i18n::Lang::Ko).unwrap().pixels((SIDE, SIDE), 384, draw).unwrap();
             let solid = |x: i32, y: i32| pixels[((y * SIDE + x) * 4 + 3) as usize] == 255;
             // 돛이 있는 자리를 위에서 물에 닿는 곳까지 훑는다. 1 이 4 픽셀이다.
             for x in 128 - 28..128 + 28 {
@@ -601,7 +601,7 @@ mod tests {
         let (day, wet) = ((rgb(0xCFE6FF), rgb(0x9CCBFF)), (rgb(0x3F8CFA), rgb(0x1552CF)));
         let (dim, gray) = ((rgb(0xC3CAD4), rgb(0xAEB7C3)), (rgb(0x8A95A3), rgb(0x6B7582)));
         for (name, sky, water, awake) in [("on", day, wet, true), ("off", dim, gray, false)] {
-            let pixels = Gfx::new().unwrap().pixels((1024, 1024), 384, |g| {
+            let pixels = Gfx::new(crate::i18n::Lang::Ko).unwrap().pixels((1024, 1024), 384, |g| {
                 let all = g.rounded(rect(0.0, 0.0, SIDE, SIDE), 0.0)?;
                 g.pour(&all, &[(0.0, sky.0), (170.0, sky.1)])?;
                 let look = Look { pet: Pet::Biori, tint: None, own: None };
@@ -628,7 +628,7 @@ mod tests {
             Pet::ALL.into_iter().filter(|p| p.act().is_some() && (only.is_empty() || only == p.key())).collect();
         let (w, h, columns) = (66.0, 74.0, 24);
         let size = ((w * columns as f32 * 2.0) as i32, (h * pets.len() as f32 * 2.0) as i32);
-        let pixels = Gfx::new().unwrap().pixels(size, 192, |g| {
+        let pixels = Gfx::new(crate::i18n::Lang::Ko).unwrap().pixels(size, 192, |g| {
             for (row, pet) in pets.iter().enumerate() {
                 let mut column = 0;
                 film(*pet, busy, won, |t, a| {

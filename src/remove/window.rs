@@ -3,7 +3,9 @@
 use super::{find, remove, Found};
 use crate::gfx::{alpha, mix, rect, rgb, Align, Buffer, Font, Gfx, Rect};
 use crate::hooks;
+use crate::i18n::Lang;
 use crate::pet::{self, Look, Pet};
+use crate::settings::Settings;
 use crate::ui::{self, match_theme, Theme, WHITE};
 use crate::win::{self, Cursor, Message};
 use std::cell::RefCell;
@@ -48,6 +50,7 @@ enum Ctl {
 struct App {
     hwnd: HWND,
     dpi: u32,
+    lang: Lang,
     step: Step,
     /// 처음에 찾은 것과 지금 남은 것
     found: Found,
@@ -73,19 +76,20 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 /// 앞의 파일 이름과 나머지 개수, 폴더. 폴더가 길어서 잘려도 이름은 보이게 앞에 적는다.
 /// 앞의 것을 지우고 다시 누르면 다음 파일이 나온다.
-fn place(files: &[PathBuf]) -> String {
+fn place(files: &[PathBuf], lang: Lang) -> String {
     let [first, more @ ..] = files else { return String::new() };
     let name = first.file_name().unwrap_or_default().to_string_lossy();
-    let many = if more.is_empty() { String::new() } else { format!(" 외 {}개", more.len()) };
+    let many = if more.is_empty() { String::new() } else { lang.remove_more(more.len()) };
     format!("{name}{many} · {}", first.parent().unwrap_or(first).display())
 }
 
 impl App {
-    fn new(hwnd: HWND, dpi: u32) -> Self {
+    fn new(hwnd: HWND, dpi: u32, lang: Lang) -> Self {
         let found = find(&[]);
         App {
             hwnd,
             dpi,
+            lang,
             step: if found.is_empty() { Step::Nothing } else { Step::Ask },
             left: found.clone(),
             places: found.programs.clone(),
@@ -167,13 +171,13 @@ impl App {
 
     fn words(&self) -> (&'static str, &'static str) {
         match self.step {
-            Step::Ask => ("비오리를 지울까요?", "아래 항목을 지우면 되돌릴 수 없어요"),
-            Step::Busy => ("지우는 중이에요", "잠시만 기다려 주세요"),
-            Step::Done => ("깔끔하게 지웠어요", "이 삭제 프로그램도 이제 지워도 돼요"),
-            Step::Left => ("지우지 못한 것이 있어요", "잠시 뒤에 다시 눌러 주세요"),
-            Step::Unsure => ("확인하지 못한 파일이 남았어요", "비오리의 파일이면 직접 지워 주세요"),
-            Step::Running => ("비오리를 끝내지 못했어요", "트레이 아이콘에서 직접 끝낸 뒤 다시 눌러 주세요"),
-            Step::Nothing => ("지울 것이 없어요", "이 PC에서 비오리를 찾지 못했어요"),
+            Step::Ask => (self.lang.remove_ask_title(), self.lang.remove_ask_about()),
+            Step::Busy => (self.lang.remove_busy_title(), self.lang.remove_busy_about()),
+            Step::Done => (self.lang.remove_done_title(), self.lang.remove_done_about()),
+            Step::Left => (self.lang.remove_left_title(), self.lang.remove_left_about()),
+            Step::Unsure => (self.lang.remove_unsure_title(), self.lang.remove_unsure_about()),
+            Step::Running => (self.lang.remove_running_title(), self.lang.remove_running_about()),
+            Step::Nothing => (self.lang.remove_nothing_title(), self.lang.remove_nothing_about()),
         }
     }
 
@@ -181,22 +185,30 @@ impl App {
     fn rows(&self) -> [(&'static str, String, bool, bool); 3] {
         let (f, l) = (&self.found, &self.left);
         let program = match &f.programs[..] {
-            [] if f.is_empty() => "없어요".into(),
-            [] => "찾지 못했어요. 남아 있으면 직접 지워 주세요".into(),
+            [] if f.is_empty() => self.lang.remove_none_found().into(),
+            [] => self.lang.remove_programs_missing().into(),
             [one] => one.display().to_string(),
-            [one, more @ ..] => format!("{}곳 · {}", more.len() + 1, one.display()),
+            [one, more @ ..] => {
+                format!("{} · {}", self.lang.remove_places(more.len() + 1), one.display())
+            }
         };
         let data = match (f.settings, f.records) {
-            (false, None) => "없어요".into(),
-            (true, None) => "설정".into(),
-            (_, Some(0)) => "쓰다 만 앱 기록".into(),
-            (_, Some(n)) => format!("앱 기록 {n}일 치 포함"),
+            (false, None) => self.lang.remove_none_found().into(),
+            (true, None) => self.lang.remove_settings().into(),
+            (_, Some(0)) => self.lang.remove_partial_records().into(),
+            (_, Some(1)) => self.lang.remove_record_one_day(1),
+            (_, Some(n)) => self.lang.remove_record_days(n),
         };
-        let startup = if f.startup { "등록되어 있어요" } else { "등록되어 있지 않아요" };
+        let startup = if f.startup { self.lang.remove_enabled() } else { self.lang.remove_disabled() };
         [
-            ("프로그램", program, !f.programs.is_empty(), !l.programs.is_empty() || !l.unsure.is_empty()),
-            ("Windows 켤 때 같이 시작", startup.into(), f.startup, l.startup),
-            ("설정과 앱 기록", data, f.has_data(), l.has_data()),
+            (
+                self.lang.remove_programs(),
+                program,
+                !f.programs.is_empty(),
+                !l.programs.is_empty() || !l.unsure.is_empty(),
+            ),
+            (self.lang.remove_startup(), startup.into(), f.startup, l.startup),
+            (self.lang.remove_data(), data, f.has_data(), l.has_data()),
         ]
     }
 
@@ -217,9 +229,9 @@ impl App {
             let y = PANEL.y + 6.0 + ROW * i as f32;
             let gone = had && !left;
             let note = match self.step {
-                Step::Unsure if had && left => place(&self.left.unsure),
-                Step::Left if had && left => "지우지 못했어요".into(),
-                Step::Done | Step::Left | Step::Unsure if gone => "지웠어요".into(),
+                Step::Unsure if had && left => place(&self.left.unsure, self.lang),
+                Step::Left if had && left => self.lang.remove_failed().into(),
+                Step::Done | Step::Left | Step::Unsure if gone => self.lang.remove_removed().into(),
                 _ => note,
             };
             self.draw_mark(g, (PANEL.x + 26.0, y + ROW / 2.0), had, gone);
@@ -260,19 +272,29 @@ impl App {
             }
         };
         match self.step {
-            Step::Busy => button(Ctl::Remove, "지우는 중…", t.well, t.sub),
-            Step::Done | Step::Nothing => button(Ctl::Close, "닫기", t.blue, WHITE),
+            Step::Busy => button(Ctl::Remove, self.lang.remove_busy_button(), t.well, t.sub),
+            Step::Done | Step::Nothing => button(Ctl::Close, self.lang.remove_close(), t.blue, WHITE),
             _ => {
                 let again = self.step != Step::Ask;
-                button(Ctl::Close, if again { "닫기" } else { "취소" }, t.well, t.text);
-                button(Ctl::Remove, if again { "다시 지우기" } else { "지우기" }, rgb(RED), WHITE);
+                button(
+                    Ctl::Close,
+                    if again { self.lang.remove_close() } else { self.lang.remove_cancel() },
+                    t.well,
+                    t.text,
+                );
+                button(
+                    Ctl::Remove,
+                    if again { self.lang.remove_again() } else { self.lang.remove_button() },
+                    rgb(RED),
+                    WHITE,
+                );
             }
         }
     }
 
     fn paint(&mut self) {
         win::paint(self.hwnd, |dc, _| {
-            let Some(g) = self.gfx.take().or_else(|| Gfx::new().ok()) else { return };
+            let Some(g) = self.gfx.take().or_else(|| Gfx::new(self.lang).ok()) else { return };
             let mut buffer = self.buffer.take();
             let (w, h) = size(self.dpi);
             let all = RECT { left: 0, top: 0, right: w, bottom: h };
@@ -287,13 +309,14 @@ impl App {
 
 pub fn run() -> Result<()> {
     const CLASS: &str = "AutoBoostUninstallWindow";
+    let lang = Settings::load().language.resolve();
     win::register::<Uninstall>(CLASS, WNDCLASS_STYLES(0), Cursor::Arrow, true)?;
     let (x, y) = win::mouse();
     let area = ui::screen(win::monitor_at(x, y)).1;
     // 띄울 화면에 먼저 만들어야 그 화면의 배율을 알 수 있다
     let hwnd = win::create(win::New {
         class: CLASS,
-        title: "비오리 지우기",
+        title: lang.remove_title(),
         style: STYLE,
         extra: WINDOW_EX_STYLE(0),
         at: (area.left, area.top),
@@ -303,7 +326,7 @@ pub fn run() -> Result<()> {
     let (dpi, (w, h)) = fit(hwnd, hooks::dpi().unwrap_or_else(|| win::dpi_of(hwnd)), &area);
     let (x, y) = ((area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2);
     win::place(hwnd, (x, y.max(area.top)), Some((w, h)));
-    let new = App::new(hwnd, dpi);
+    let new = App::new(hwnd, dpi, lang);
     APP.with(|a| *a.borrow_mut() = Some(new));
     match_caption(hwnd);
     win::show(hwnd, if hooks::many() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });

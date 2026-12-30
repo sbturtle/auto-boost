@@ -77,6 +77,46 @@ jobs:
           foreach ($p in $started) {
             if ($p.HasExited) { throw "켜자마자 꺼졌습니다(종료 코드 $($p.ExitCode))" }
             Stop-Process $p
+            $p.WaitForExit()
+          }
+
+      - name: Windows 표시 언어와 앱 언어 확인
+        shell: pwsh
+        run: |
+          # 배포할 두 실행 파일을 깨끗한 설정으로 켜고 실제 창 제목을 확인한다.
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'biori-language'
+          $dir = New-Item -ItemType Directory -Path "$env:LOCALAPPDATA/AutoBoost" -Force
+          $ui = Get-UICulture
+          foreach ($language in 'auto', 'en', 'ko') {
+            $ko = $language -eq 'ko' -or ($language -eq 'auto' -and $ui.TwoLetterISOLanguageName -eq 'ko')
+            $expected = $ko ? @('비오리', '비오리 지우기') : @('Biori', 'Uninstall Biori')
+            @("language=$language", 'widget=false', 'update=false', 'boost_temp=false') |
+              Set-Content "$dir/settings.ini" -Encoding utf8NoBOM
+            $apps = @()
+            try {
+              foreach ($exe in 'AutoBoost', 'AutoBoost-Uninstall') {
+                $apps += Start-Process "target/release/$exe.exe" -PassThru
+              }
+              foreach ($p in $apps) {
+                $limit = [DateTime]::UtcNow.AddSeconds(15)
+                do {
+                  if ($p.HasExited) { throw "$($p.Id) 프로세스가 시작 중에 종료됐습니다" }
+                  $p.Refresh()
+                  if ($p.MainWindowTitle) { break }
+                  Start-Sleep -Milliseconds 100
+                } while ([DateTime]::UtcNow -lt $limit)
+              }
+              $titles = $apps.MainWindowTitle
+              Write-Host "Windows $($ui.Name) / $language / $($titles -join ', ')"
+              if ($titles[0] -cne $expected[0] -or $titles[1] -cne $expected[1]) {
+                throw "기대한 창 제목이 아닙니다. $($expected -join ', ')"
+              }
+            } finally {
+              foreach ($p in $apps) {
+                if (!$p.HasExited) { Stop-Process -InputObject $p }
+                $p.WaitForExit()
+              }
+            }
           }
 
       - name: 릴리스 파일 모으기

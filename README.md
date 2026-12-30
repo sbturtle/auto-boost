@@ -28,6 +28,12 @@
 
 ## 사용법
 
+### 표시 언어
+
+「설정」 맨 위의 「언어」에서 **자동 · 한국어 · English** 중 하나를 고릅니다. 자동은 Windows 표시 언어가 한국어이면 한국어로, 그 외에는 영어로 표시합니다. 선택한 언어는 바로 적용되며 다음 실행에도 유지됩니다.
+
+To switch to English, open the rightmost tab (**설정 → 언어**) and choose **English**. In **Settings → Language**, choose **System** to follow Windows. Biori uses Korean on Korean-language systems and English everywhere else. You can switch languages without restarting.
+
 ### 부스트 기준과 타이머
 
 - **기준**: 첫 화면의 점선을 위아래로 끌거나 「80% 넘으면 부스트」를 눌러 바꿉니다.

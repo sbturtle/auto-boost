@@ -183,7 +183,6 @@ impl Theme {
 // ---------------------------------------------------------------- 그리기
 
 /// 왼쪽 위에 적는 이름. 앞에는 작은 비오리가 있다.
-const NAME: &str = "비오리";
 const NAME_X: f32 = L + 26.0;
 
 /// 캐릭터가 창의 물에 뜨는 가로 자리와 크기. 홈에서와, 물이 얕아졌을 때.
@@ -265,7 +264,7 @@ impl App {
             Ok(())
         })?;
         g.faded(self.raised, || {
-            let at = rect(NAME_X + g.width(NAME, Font::Label) + 9.0, 9.0, 44.0, 20.0);
+            let at = rect(NAME_X + g.width(self.lang.app_name(), Font::Label) + 9.0, 9.0, 44.0, 20.0);
             g.fill(at, 10.0, alpha(self.theme.float, 0.82));
             let now = format!("{:.0}%", self.mem.percent);
             g.text(&now, at, Font::Label, Align::Center, self.theme.blue_text);
@@ -309,7 +308,7 @@ impl App {
     }
 
     fn draw_labels(&self, g: &Gfx, ink: Color, home: f32) {
-        g.text(NAME, rect(NAME_X, 8.0, 160.0, 22.0), Font::Label, Align::Left, ink);
+        g.text(self.lang.app_name(), rect(NAME_X, 8.0, 160.0, 22.0), Font::Label, Align::Left, ink);
         for c in [Ctl::Minimize, Ctl::Close] {
             let a = self.area(c);
             if self.hover == Some(c) {
@@ -334,11 +333,11 @@ impl App {
         let x = L + g.width(&n, Font::Huge) + 3.0;
         g.text("%", rect(x, 180.0, 50.0, 40.0), Font::Unit, Align::Left, ink);
 
-        let used = format!("{:.1}GB 중 {:.1}GB 사용 중", gb(self.mem.total), gb(self.mem.used));
+        let used = self.lang.memory_usage(gb(self.mem.used), gb(self.mem.total));
         g.text(&used, rect(L, 217.0, 240.0, 20.0), Font::Label, Align::Left, ink);
         let cpu = self.cpu.percent.map_or("…".into(), |p| format!("{p:.0}%"));
-        let temp = self.clean.survey.map_or("재는 중…".into(), |s| size(s.temp));
-        g.text(&format!("CPU {cpu} · 임시 파일 {temp}"), rect(L, 236.0, 240.0, 20.0), Font::Label, Align::Left, ink);
+        let temp = self.clean.survey.map_or(self.lang.measuring().into(), |s| size(s.temp));
+        g.text(&self.lang.cpu_temp(&cpu, &temp), rect(L, 236.0, 240.0, 20.0), Font::Label, Align::Left, ink);
     }
 
     /// 기준선 오른쪽 손잡이. 위아래로 끌거나 눌러서 바꾼다.
@@ -355,8 +354,12 @@ impl App {
             g.line((x + 3.4, y + d * 3.0), (x, y + d * 6.2), 1.7, t.sub);
         }
         let value = format!("{}%", self.s.rules.threshold);
-        g.text(&value, rect(a.x + 30.0, a.y, 40.0, a.h), Font::Strong, Align::Left, t.blue_text);
-        g.text("넘으면 부스트", rect(a.x + 67.0, a.y, 90.0, a.h), Font::Label, Align::Left, t.text);
+        let (number, words) = match self.lang {
+            Lang::Ko => (30.0, 67.0),
+            Lang::En => (107.0, 28.0),
+        };
+        g.text(&value, rect(a.x + number, a.y, 40.0, a.h), Font::Strong, Align::Left, t.blue_text);
+        g.text(self.lang.threshold(), rect(a.x + words, a.y, 80.0, a.h), Font::Label, Align::Left, t.text);
     }
 
     fn draw_power(&self, g: &Gfx) {
@@ -364,8 +367,8 @@ impl App {
         let (a, k) = (self.area(Ctl::Power), self.knobs[0]);
         g.shadow(a, 22.0, 14.0, 0.2 * k);
         g.fill(a, 22.0, mix(alpha(WHITE, if self.hover == Some(Ctl::Power) { 0.42 } else { 0.32 }), WHITE, k));
-        g.text("켜짐", rect(a.x + 12.0, a.y, 36.0, a.h), Font::Strong, Align::Center, alpha(rgb(0x195ED0), k));
-        g.text("꺼짐", rect(a.x + 44.0, a.y, 36.0, a.h), Font::Strong, Align::Center, alpha(WHITE, 1.0 - k));
+        g.text(self.lang.on(), rect(a.x + 12.0, a.y, 36.0, a.h), Font::Strong, Align::Center, alpha(rgb(0x195ED0), k));
+        g.text(self.lang.off(), rect(a.x + 44.0, a.y, 36.0, a.h), Font::Strong, Align::Center, alpha(WHITE, 1.0 - k));
         let (x, y) = (a.x + 22.0 + (a.w - 44.0) * k, a.y + 22.0);
         g.dot((x, y), 18.0, mix(WHITE, t.blue, k));
         let ink = mix(rgb(0x5E6A79), WHITE, k);
@@ -399,7 +402,7 @@ impl App {
             }
         }
         // 숫자와 단위를 한 덩어리로 가운데에 둔다
-        let unit = if e.field == Field::Threshold { "%" } else { "분" };
+        let unit = if e.field == Field::Threshold { "%" } else { self.lang.minute_unit() };
         let shown = e.typed.clone().unwrap_or_else(|| v.to_string());
         let (w, u) = (g.width(&shown, Font::Head), g.width(unit, Font::Head));
         let (mid, y) = e.at.mid();

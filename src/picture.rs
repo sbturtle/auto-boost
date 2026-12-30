@@ -1,7 +1,7 @@
 //! 사용자가 고른 그림. 작게 줄여서 이 PC에만 저장하고, 원본은 건드리지 않는다.
 //! `%LOCALAPPDATA%\AutoBoost\picture.bin` 에 너비, 높이(4바이트씩)와 픽셀(파랑, 초록, 빨강, 투명도)을 그대로 적는다.
 
-use crate::{hooks, settings};
+use crate::{hooks, i18n::Lang, settings};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -145,8 +145,8 @@ pub enum Taken {
 }
 
 /// 파일을 고르는 창을 띄운다. 취소하면 None
-pub fn choose(owner: HWND) -> Option<HSTRING> {
-    hooks::picked().map(HSTRING::from).or_else(|| unsafe { ask(owner) }.ok())
+pub fn choose(owner: HWND, lang: Lang) -> Option<HSTRING> {
+    hooks::picked().map(HSTRING::from).or_else(|| unsafe { ask(owner, lang) }.ok())
 }
 
 /// 고른 그림을 읽어서 저장한다. 느린 공유 폴더에 있으면 오래 걸리므로 다른 스레드에서 부른다.
@@ -167,12 +167,15 @@ pub fn take(path: &HSTRING) -> Taken {
     }
 }
 
-unsafe fn ask(owner: HWND) -> Result<HSTRING> {
+unsafe fn ask(owner: HWND, lang: Lang) -> Result<HSTRING> {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    let kinds =
-        [COMDLG_FILTERSPEC { pszName: w!("그림"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.heic") }];
+    let label = HSTRING::from(lang.pictures());
+    let kinds = [COMDLG_FILTERSPEC {
+        pszName: windows::core::PCWSTR(label.as_ptr()),
+        pszSpec: w!("*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.heic"),
+    }];
     let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-    d.SetTitle(w!("위젯에 띄울 그림 고르기"))?;
+    d.SetTitle(&HSTRING::from(lang.pick_picture()))?;
     d.SetFileTypes(&kinds)?;
     d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_DONTADDTORECENT)?;
     d.Show(Some(owner))?;

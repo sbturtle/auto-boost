@@ -146,18 +146,18 @@ impl App {
     pub fn draw_page(&self, g: &Gfx) {
         if self.recorder.stuck() {
             let foot = rect(0.0, 617.0, W, 20.0);
-            g.text("지우지 못한 기록이 있어요. 다시 눌러 주세요", foot, Font::Small, Align::Center, self.theme.bad);
+            g.text(self.lang.erase_failed(), foot, Font::Small, Align::Center, self.theme.bad);
         }
         if self.invites() {
             return self.draw_invite(g);
         }
         let t = &self.theme;
         let day = self.day_name();
-        g.text(&format!("{day} 많이 쓴 앱"), rect(L, 102.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
+        g.text(&self.lang.top_title(&day), rect(L, 102.0, 240.0, 24.0), Font::Head, Align::Left, t.text);
         self.draw_turn(g);
         self.draw_flow(g);
         g.fill(TABS, 11.0, t.well);
-        for (by, name) in [(By::Time, "쓴 시간"), (By::Memory, "메모리"), (By::Cpu, "CPU")] {
+        for (by, name) in [(By::Time, self.lang.time()), (By::Memory, self.lang.memory()), (By::Cpu, "CPU")] {
             self.draw_choice(g, Ctl::Rank(by), name, self.page.by == by);
         }
         self.draw_rank(g, &day);
@@ -166,9 +166,9 @@ impl App {
 
     fn day_name(&self) -> String {
         match self.page.date {
-            None => "오늘".into(),
-            Some(d) if sys::today().number() - d.number() == 1 => "어제".into(),
-            Some(Date(_, m, d)) => format!("{m}월 {d}일"),
+            None => self.lang.today().into(),
+            Some(d) if sys::today().number() - d.number() == 1 => self.lang.yesterday().into(),
+            Some(Date(_, m, d)) => self.lang.month_day(m, d),
         }
     }
 
@@ -176,23 +176,23 @@ impl App {
         let (t, by) = (&self.theme, self.page.by);
         let top = self.page.day.top(by, SHOWN);
         let (title, about) = match (top.first(), by) {
-            (Some((name, v)), By::Time) => (*name, format!("{day} {} 동안 함께했어요", amount(by, *v))),
-            (Some((name, _)), By::Memory) => (*name, format!("{day} 메모리를 가장 많이 차지했어요")),
-            (Some((name, _)), By::Cpu) => (*name, format!("{day} PC에 일을 가장 많이 시켰어요")),
+            (Some((name, v)), By::Time) => (*name, self.lang.top_time(day, &amount(self.lang, by, *v))),
+            (Some((name, _)), By::Memory) => (*name, self.lang.top_memory(day)),
+            (Some((name, _)), By::Cpu) => (*name, self.lang.top_cpu(day)),
             (None, _) if self.page.date.is_none() && self.s.record => {
-                ("기록을 모으고 있어요", "잠시 뒤에 여기에 나와요".to_string())
+                (self.lang.collecting(), self.lang.rank_soon().to_string())
             }
-            (None, _) => ("아직 기록이 없어요", "앱 기록을 켜면 여기에 나와요".to_string()),
+            (None, _) => (self.lang.no_history(), self.lang.enable_history().to_string()),
         };
         self.draw_host(g, SAYS, !top.is_empty()); // 1등을 알려 준다
         let inside = rect(SAYS.x + 14.0, SAYS.y + 5.0, SAYS.w - 28.0, 21.0);
-        g.name(title, inside, Font::Name, t.text);
+        g.name(self.lang.app_label(title), inside, Font::Name, t.text);
         g.text(&about, rect(inside.x, SAYS.y + 24.0, inside.w, 19.0), Font::Small, Align::Left, t.sub);
 
         let most = top.first().map_or(1.0, |a| a.1);
         for (i, (name, v)) in top.iter().enumerate() {
             let y = LIST + ROW * i as f32;
-            self.draw_bar(g, y, i, name, &amount(by, *v), (v / most) as f32 * self.page.grown);
+            self.draw_bar(g, y, i, name, &amount(self.lang, by, *v), (v / most) as f32 * self.page.grown);
         }
     }
 
@@ -201,15 +201,15 @@ impl App {
         let (t, d) = (&self.theme, &self.page.day);
         let small = |s: &str, r: Rect, align, c| g.text(s, r, Font::Axis, align, c);
         g.fill(FLOW, 18.0, t.panel);
-        g.text("메모리 흐름", rect(32.0, 148.0, 120.0, 18.0), Font::Label, Align::Left, t.sub);
+        g.text(self.lang.flow(), rect(32.0, 148.0, 120.0, 18.0), Font::Label, Align::Left, t.sub);
         if d.boosts > 0 {
-            let words = format!("부스트 {}번", d.boosts);
+            let words = self.lang.boosts(d.boosts);
             small(&words, rect(260.0, 148.0, 100.0, 18.0), Align::Right, t.sub);
             bolt(g, (360.0 - g.width(&words, Font::Axis) - 9.0, 157.0), 10.0, t.dry);
         }
         let axis = Axis::of(d);
         for h in (axis.from..=24).step_by(6) {
-            let (x, words) = (axis.x(h as f32 * 60.0), format!("{h}시"));
+            let (x, words) = (axis.x(h as f32 * 60.0), self.lang.axis_hour(h));
             let (x, align) = match h {
                 24 => (x - 60.0, Align::Right),
                 _ if h == axis.from => (x, Align::Left),
@@ -227,10 +227,10 @@ impl App {
         if d.flow.is_empty() {
             bolts();
             let words = match &d.peak {
-                Some((percent, at)) => format!("{at}에 {percent:.0}%로 가장 많이 찼어요"),
-                None if today => "잠시 뒤부터 여기에 그려요".into(),
-                None if self.page.date.is_none() => "기록을 켜면 여기에 그려요".into(),
-                None => "이날은 메모리를 재지 못했어요".into(),
+                Some((percent, at)) => self.lang.peak(at, *percent),
+                None if today => self.lang.flow_soon().into(),
+                None if self.page.date.is_none() => self.lang.enable_flow().into(),
+                None => self.lang.no_flow().into(),
             };
             return g.text(&words, rect(0.0, 190.0, W, 20.0), Font::Small, Align::Center, t.sub);
         }
@@ -279,7 +279,7 @@ impl App {
             place.is_some()
         };
         if let Some((x, y)) = last {
-            let words = format!("지금 {:.0}%", self.mem.percent);
+            let words = self.lang.current(self.mem.percent);
             let w = g.width(&words, Font::Axis) + 1.0;
             let at = |x, y| rect(x, y, w, 16.0);
             let mut places =
@@ -294,7 +294,7 @@ impl App {
             if !d.flow.contains_key(&(when / SLOT)) {
                 g.dot((x, y), 3.0, if *percent > self.s.rules.threshold as f64 { t.over.1 } else { t.blue });
             }
-            let words = format!("{at}에 {percent:.0}%");
+            let words = self.lang.peak_at(at, *percent);
             let w = g.width(&words, Font::Tiny) + 1.0;
             let at = |x: f32, y| rect(x.clamp(32.0, 360.0 - w), y, w, 16.0);
             let places = [
@@ -307,12 +307,11 @@ impl App {
             // 지금이 가장 높으면 「지금」 하나로 충분하다
             let past = last.is_none_or(|(now, _)| x < now - 6.0 || percent.round() > self.mem.percent.round());
             if past && !write(&words, Font::Tiny, Align::Left, t.text, &places) {
-                g.text(&format!("{words}까지 찼어요"), SPOT, Font::Tiny, Align::Left, t.text);
+                g.text(&self.lang.peak_caption(&words), SPOT, Font::Tiny, Align::Left, t.text);
             }
         }
         // 그날의 기준은 남기지 않으므로, 지난날에는 지금 기준을 그었다고 밝힌다
-        let when = if self.page.date.is_some() { "지금 " } else { "" };
-        let words = format!("{when}기준 {line:.0}%");
+        let words = if self.page.date.is_some() { self.lang.current_limit(line) } else { self.lang.limit(line) };
         let w = g.width(&words, Font::Axis) + 1.0;
         let places =
             [(360.0 - w, 1.0), (32.0, 1.0), (360.0 - w, -17.0), (32.0, -17.0)].map(|(x, d)| rect(x, y + d, w, 16.0));
@@ -323,11 +322,11 @@ impl App {
         let t = &self.theme;
         g.fill(KEEP, 18.0, t.panel);
         let name = rect(KEEP.x + 16.0, KEEP.y, 140.0, KEEP.h);
-        g.text("앱 기록 남기기", name, Font::Body, Align::Left, t.text);
+        g.text(self.lang.record(), name, Font::Body, Align::Left, t.text);
         if self.enabled(Ctl::Erase) {
             let (a, hot) = (self.area(Ctl::Erase), self.hover == Some(Ctl::Erase));
             let (words, ink) =
-                if self.page.sure { ("정말 지울까요?", t.bad) } else { ("모두 지우기", t.sub) };
+                if self.page.sure { (self.lang.confirm_erase(), t.bad) } else { (self.lang.erase(), t.sub) };
             if hot || self.page.sure {
                 g.fill(a, 10.0, t.well);
             }
@@ -336,7 +335,7 @@ impl App {
         self.draw_switch(g, Ctl::Record, self.knobs[6]);
         if !self.recorder.stuck() {
             let foot = rect(0.0, 617.0, W, 20.0);
-            g.text("이 PC에만 저장하고 30일이 지나면 지워요", foot, Font::Small, Align::Center, t.sub);
+            g.text(self.lang.retention(), foot, Font::Small, Align::Center, t.sub);
         }
     }
 
@@ -347,13 +346,13 @@ impl App {
         g.fill(rect(mid - 46.0, 263.0, 92.0, 16.0), 8.0, alpha(t.blue, 0.2));
         pet::draw_still(g, self.host(), (mid, 260.0), (-2.6, 2.6), true);
         let line = |y: f32, s: &str, font, c| g.text(s, rect(0.0, y, W, 24.0), font, Align::Center, c);
-        line(298.0, "오늘 가장 많이 쓴 앱은 뭘까요?", Font::Head, t.text);
-        line(328.0, "앱마다 쓴 시간과 메모리, 하루의 메모리 흐름을 보여 드려요", Font::Small, t.sub);
-        line(362.0, "앱 이름과 사용량, 메모리 흐름, 부스트한 때만 저장해요", Font::Small, t.sub);
-        line(382.0, "창 제목이나 연 파일은 보지 않고, 어디로도 보내지 않아요", Font::Small, t.sub);
+        line(298.0, self.lang.invite(), Font::Head, t.text);
+        line(328.0, self.lang.invite_about(), Font::Small, t.sub);
+        line(362.0, self.lang.tracked(), Font::Small, t.sub);
+        line(382.0, self.lang.private(), Font::Small, t.sub);
         self.draw_button(g, Ctl::Record, t.blue);
-        g.text("기록 시작하기", self.area(Ctl::Record), Font::Strong, Align::Center, WHITE);
-        g.text("언제든 끄고 지울 수 있어요", rect(0.0, 482.0, W, 20.0), Font::Small, Align::Center, t.sub);
+        g.text(self.lang.start_tracking(), self.area(Ctl::Record), Font::Strong, Align::Center, WHITE);
+        g.text(self.lang.stop_anytime(), rect(0.0, 482.0, W, 20.0), Font::Small, Align::Center, t.sub);
     }
 }
 
@@ -440,13 +439,13 @@ pub fn chevron(g: &Gfx, (x, y): (f32, f32), d: f32, c: crate::gfx::Color) {
     }
 }
 
-fn amount(by: By, v: f64) -> String {
+fn amount(lang: Lang, by: By, v: f64) -> String {
     match by {
         By::Time => match v as u64 / 60 {
-            0 => "1분 미만".into(),
-            m @ 1..60 => format!("{m}분"),
-            m if m % 60 == 0 => format!("{}시간", m / 60),
-            m => format!("{}시간 {}분", m / 60, m % 60),
+            0 => lang.under_minute().into(),
+            m @ 1..60 => lang.minutes(m),
+            m if m % 60 == 0 => lang.hours(m / 60),
+            m => lang.time_spent(m / 60, m % 60),
         },
         By::Memory if v >= 1000.0 => format!("{:.1}GB", v / 1024.0),
         By::Memory => format!("{v:.0}MB"),
@@ -494,14 +493,21 @@ mod tests {
     }
 
     #[test]
+    fn english_history() {
+        assert_eq!(amount(Lang::En, By::Time, 59.0), "<1 min");
+        assert_eq!(amount(Lang::En, By::Time, 7859.0), "2h 10m");
+        assert_eq!(Lang::En.peak("09:35", 95.2), "Peak 95% at 09:35");
+    }
+
+    #[test]
     fn 읽기_쉬운_단위로_적는다() {
         for (v, want) in
             [(59.0, "1분 미만"), (60.0, "1분"), (3599.0, "59분"), (3600.0, "1시간"), (7859.0, "2시간 10분")]
         {
-            assert_eq!(amount(By::Time, v), want);
+            assert_eq!(amount(Lang::Ko, By::Time, v), want);
         }
-        assert_eq!(amount(By::Memory, 999.0), "999MB");
-        assert_eq!(amount(By::Memory, 1536.0), "1.5GB");
-        assert_eq!(amount(By::Cpu, 12.34), "12.3%");
+        assert_eq!(amount(Lang::Ko, By::Memory, 999.0), "999MB");
+        assert_eq!(amount(Lang::Ko, By::Memory, 1536.0), "1.5GB");
+        assert_eq!(amount(Lang::Ko, By::Cpu, 12.34), "12.3%");
     }
 }

@@ -186,6 +186,10 @@ pub fn create(n: New) -> Result<HWND> {
     unsafe { CreateWindowExW(n.extra, &class, &title, n.style, x, y, w, h, n.owner, None, Some(me()), None) }
 }
 
+pub fn set_title(hwnd: HWND, title: &str) {
+    let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(title)) };
+}
+
 pub fn destroy(hwnd: HWND) {
     let _ = unsafe { DestroyWindow(hwnd) };
 }
