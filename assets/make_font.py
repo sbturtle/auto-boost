@@ -1,4 +1,4 @@
-"""화면 글꼴(font-500·600·700.otf)을 다시 만들 때만 쓴다. fonttools 필요.
+"""화면 글꼴(font-500·600·700.woff2)을 다시 만들 때만 쓴다. fonttools[woff] 필요.
 
     python make_font.py <Pretendard-Medium.otf 등이 있는 폴더>
 
@@ -30,7 +30,7 @@ common = {c for c in map(chr, range(0xAC00, 0xD7A4)) if len(c.encode("euc_kr", "
 assert len(common) == 2350
 
 for weight, style in FACES.items():
-    font = TTFont(Path(sys.argv[1]) / f"Pretendard-{style}.otf")
+    font = TTFont(Path(sys.argv[1]) / f"Pretendard-{style}.otf", recalcTimestamp=False)
     missing = text - set(map(chr, font.getBestCmap()))
     assert not missing, f"Pretendard 에 없는 글자: {missing}"
     options = subset.Options(layout_features=["kern", "tnum", "ccmp", "liga"], name_IDs=[0, 1, 2, 3, 4, 5, 6, 13, 14, 16, 17])
@@ -42,7 +42,8 @@ for weight, style in FACES.items():
     for record in list(font["name"].names):
         if record.nameID in names:
             record.string = names[record.nameID]
-    out = HERE / f"font-{weight}.otf"
+    font.flavor = "woff2"
+    out = HERE / f"font-{weight}.woff2"
     font.save(out)
     print(out.name, out.stat().st_size, "bytes")
 

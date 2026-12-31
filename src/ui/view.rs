@@ -199,8 +199,11 @@ impl App {
             // 판이 오르내리는 동안 내용도 함께 움직인다
             let by = top - if self.sheet == Sheet::Home { SHEET.0 } else { SHEET.1 };
             g.moved((0.0, by), 0.0, (1.0, 1.0), || self.draw_sheet(g));
-            g.fill(rect(0.0, FOOT, W, H - FOOT), 0.0, self.theme.sheet);
-            self.draw_tabs(g);
+            let foot = rect(0.0, FOOT, W, H - FOOT);
+            if g.sees(foot) {
+                g.fill(foot, 0.0, self.theme.sheet);
+                self.draw_tabs(g);
+            }
         }
         // 정리하는 동안과 결과가 나온 동안에는 「정리하기」가 없다
         let focus = self.focus.filter(|&c| c != Ctl::Sweep || self.enabled(c));
