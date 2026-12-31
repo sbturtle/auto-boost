@@ -77,9 +77,9 @@ fn pt((x, y): (f32, f32)) -> Vector2 {
 
 /// 화면에 쓰는 글자만 남긴 Pretendard. 앱 이름에 쓰는 600 굵기에는 자주 쓰는 한글이 다 있다. `assets/make_font.py` 로 만든다.
 const FACES: [&[u8]; 3] = [
-    include_bytes!("../assets/font-500.otf"),
-    include_bytes!("../assets/font-600.otf"),
-    include_bytes!("../assets/font-700.otf"),
+    include_bytes!("../assets/font-500.woff2"),
+    include_bytes!("../assets/font-600.woff2"),
+    include_bytes!("../assets/font-700.woff2"),
 ];
 const FAMILY: PCWSTR = w!("AutoBoost Sans");
 
@@ -237,9 +237,16 @@ impl Gfx {
             write.RegisterFontFileLoader(&loader)?;
             let set = write.CreateFontSetBuilder()?;
             for face in FACES {
-                let file =
-                    loader.CreateInMemoryFontFileReference(&write, face.as_ptr() as _, face.len() as u32, None)?;
-                set.AddFontFile(&file)?;
+                // DirectWrite로 그리기 도구를 만들 때만 압축을 푼다. 소유자를 넘기지 않으면
+                // 로더가 내용을 복사하므로 성공·실패 모두 원본 조각을 바로 반납할 수 있다.
+                let stream =
+                    write.UnpackFontFile(DWRITE_CONTAINER_TYPE_WOFF2, face.as_ptr().cast(), face.len() as u32)?;
+                let size = stream.GetFileSize()?;
+                let (mut data, mut ctx) = (ptr::null_mut(), ptr::null_mut());
+                stream.ReadFileFragment(&mut data, 0, size, &mut ctx)?;
+                let file = loader.CreateInMemoryFontFileReference(&write, data, size as u32, None);
+                stream.ReleaseFileFragment(ctx);
+                set.AddFontFile(&file?)?;
             }
             let faces = write.CreateFontCollectionFromFontSet(&set.CreateFontSet()?)?;
             let mut fonts = vec![];
@@ -537,6 +544,16 @@ impl Gfx {
     pub fn pour(&self, p: &Path, stops: &[(f32, Color)]) -> Result<()> {
         unsafe { self.target.FillGeometry(&p.0, &self.fade(stops)?, None) };
         Ok(())
+    }
+
+    /// 같은 도형의 일부만 덧칠할 때 별도 도형이나 레이어를 만들지 않는다.
+    pub fn clipped(&self, area: Rect, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        unsafe {
+            self.target.PushAxisAlignedClip(&area.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let drawn = draw();
+            self.target.PopAxisAlignedClip();
+            drawn
+        }
     }
 
     /// 도형 안쪽에만 그린다. 물에 잠긴 글자의 색을 바꾸는 데 쓴다.

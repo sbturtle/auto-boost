@@ -2,7 +2,7 @@
 
 use super::lane::{Gone, Lane};
 use super::page::chevron;
-use super::view::{size, W, WHITE};
+use super::view::{size, H, W, WHITE};
 use super::*;
 use crate::clean::{survey, sweep, Kind, Meter, Survey, Swept, Wait};
 use crate::gfx::{rect, rgb, Align, Font, Gfx, Rect};
@@ -55,6 +55,8 @@ pub struct Clean {
     /// 재거나 정리하는 스레드가 어디까지 했는지
     meter: Arc<Meter>,
     lane: Lane,
+    /// 목록의 남은 용량은 실제로 파일을 비운 프레임에만 다시 그린다.
+    last_freed: u64,
     chosen: [bool; 4],
     /// 휴지통을 정말 비울지 다시 확인하는 중
     sure: bool,
@@ -83,7 +85,7 @@ impl Clean {
 
     /// 정리하는 중이거나, 끝나고 캐릭터가 물길의 끝으로 가는 중
     fn busy(&self) -> bool {
-        self.sweeping || self.lane.landing
+        self.sweeping || self.lane.landing()
     }
 
     /// 물길을 보여 줄 때. 처음 재는 동안에도 보여 준다.
@@ -264,6 +266,7 @@ impl App {
         (c.round, c.meter, c.began) = (c.round + 1, meter.clone(), sys::awake_ms());
         c.cost = c.survey.as_ref().and_then(|s| s.cost(&kinds));
         (c.jobs, c.lane) = (kinds.clone(), Lane::new(c.cost.is_some()));
+        c.last_freed = 0;
         let wait = self.s.wait;
         self.behind(move || News::Swept(sweep(&kinds, wait, quiet, &meter), quiet));
         if self.open() {
@@ -301,7 +304,7 @@ impl App {
                 self.s.along_on = Some(sys::today());
             }
         }
-        self.clean.lane.landing = self.sheet == Sheet::Clean && self.open();
+        self.clean.lane.finish(self.sheet == Sheet::Clean && self.open() && !win::iconic(self.hwnd));
         self.clean.weighed_at = Some(sys::awake_ms());
         // 다시 재는 데 몇 초가 걸리기도 해서, 결과부터 알리고 뒤에서 잰다
         if let Some(s) = &mut self.clean.survey {
@@ -350,13 +353,21 @@ impl App {
     pub fn swim(&mut self, dt: f32) -> Option<u32> {
         let seen = self.sheet == Sheet::Clean && !win::iconic(self.hwnd);
         if !seen || !self.clean.working() {
-            self.clean.lane.landing = false;
+            self.clean.lane.finish(false);
             return None;
         }
         let (gone, freed) = (self.clean.gone(), self.clean.freed());
         self.clean.lane.step(dt, gone, freed);
-        self.redraw_rows(ABOVE, ITEMS.y + ITEMS.h);
-        Some(33)
+        if !self.clean.working() {
+            // 도착하면 결과와 함께 단추, 목록, 하단 안내가 다시 바뀐다.
+            self.redraw();
+            return None;
+        }
+        let changed = self.clean.sweeping && freed != self.clean.last_freed;
+        self.clean.last_freed = freed;
+        self.redraw_rows(ABOVE, if changed { ITEMS.y + ITEMS.h } else { ITEMS.y });
+        // 빠르게 남은 거리를 채우는 짧은 동안, 앞에 놓인 창에만 더 자주 그린다.
+        Some(if self.clean.lane.fast_finish() && self.in_front() { 15 } else { 33 })
     }
 
     /// 휴지통을 비울지 묻는 중에 다른 곳을 누르면 없던 일로 한다
@@ -368,9 +379,8 @@ impl App {
 
     pub fn draw_clean(&self, g: &Gfx) {
         let (t, c) = (&self.theme, &self.clean);
-        let free = sys::free_space().map(|(drive, free)| self.lang.drive_space(drive, &size(free)));
-        let free = free.unwrap_or_default();
-        let done = c.result();
+        let free =
+            || sys::free_space().map(|(drive, free)| self.lang.drive_space(drive, &size(free))).unwrap_or_default();
         if c.working() {
             g.text(&c.doing(self.lang), rect(L, ABOVE, 240.0, 24.0), Font::Head, Align::Left, t.text);
             g.text(
@@ -381,22 +391,25 @@ impl App {
                 t.blue_text,
             );
             let _ = self.draw_lane(g, &c.lane);
-        } else if let Some(freed) = done.map(|d| d.iter().sum::<u64>()) {
+        } else if let Some(freed) = c.result().map(|d| d.iter().sum::<u64>()) {
             self.draw_host(g, SAYS, true);
             let words = if freed > 0 { self.lang.freed(&size(freed)) } else { self.lang.nothing_cleared().into() };
             let inside = rect(SAYS.x + 14.0, SAYS.y + 3.0, SAYS.w - 28.0, 28.0);
             g.text(&words, inside, Font::Result, Align::Left, t.blue_text);
-            g.text(&free, rect(inside.x, SAYS.y + 29.0, inside.w, 19.0), Font::Small, Align::Left, t.sub);
+            g.text(&free(), rect(inside.x, SAYS.y + 29.0, inside.w, 19.0), Font::Small, Align::Left, t.sub);
         } else {
             let head = match c.sum() {
                 0 => self.lang.nothing_to_clear().to_string(),
                 sum => self.lang.can_free(&size(sum)),
             };
             g.text(&head, rect(L, 105.0, 220.0, 24.0), Font::Head, Align::Left, t.text);
-            g.text(&free, rect(L, 129.0, 224.0, 20.0), Font::Small, Align::Left, t.sub);
+            g.text(&free(), rect(L, 129.0, 224.0, 20.0), Font::Small, Align::Left, t.sub);
             self.draw_sweep(g);
         }
 
+        if !g.sees(rect(0.0, ITEMS.y, W, H - ITEMS.y)) {
+            return;
+        }
         g.fill(ITEMS, 18.0, t.panel);
         let all = c.survey.map_or(self.lang.measuring_total().into(), |s| self.lang.total(&size(s.temp)));
         for (k, about) in [
@@ -421,6 +434,9 @@ impl App {
         }
         self.draw_wait(g);
 
+        if !g.sees(rect(0.0, REGULAR.y, W, H - REGULAR.y)) {
+            return;
+        }
         g.fill(REGULAR, 18.0, t.panel);
         let along = self.lang.along_about();
         self.draw_item(g, mid(REGULAR, 0), self.lang.along(), (along, t.sub));

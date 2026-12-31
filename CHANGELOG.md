@@ -1,5 +1,17 @@
 # 바뀐 점
 
+## 1.8.1
+
+- 임시 파일을 정리할 때 캐릭터가 물길을 더 천천히 오가고, 방향을 바꾸거나 끝에 다다를 때 부드럽게 속도를 줄입니다.
+- 정리 화면에서 바뀐 부분만 다시 그려 CPU 사용을 줄였습니다. 마무리 동작이 빠를 때만 앞에 열린 창을 더 자주 갱신합니다.
+- 글자와 굵기는 그대로 유지하면서 내장 글꼴을 압축해 본체와 제거 프로그램의 파일 크기를 줄였습니다.
+
+### English
+
+- During cleanup, the character swims more slowly and eases into turns and stops.
+- The cleanup screen redraws only the areas that change to reduce CPU use. It refreshes more often only during fast finishing movements while the window is in the foreground.
+- Biori and its uninstaller are smaller thanks to compressed fonts. The same characters and font weights are still available.
+
 ## 1.8.0
 
 - 「설정 → 언어」에서 자동, 한국어, English 중 하나를 고를 수 있습니다. 선택하면 바로 바뀌고 다음 실행에도 유지됩니다.

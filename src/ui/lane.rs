@@ -13,7 +13,17 @@ const CALM: f32 = BED.y + 6.0;
 /// 캐릭터가 양 끝에서 떨어져 있는 만큼
 const SHORE: f32 = 17.0;
 /// 짐작할 수 없을 때 1초에 가는 만큼
-const STROLL: f32 = 0.42;
+const STROLL: f32 = 0.30;
+/// 진행률이 한꺼번에 갱신돼도 한 번에 물길을 건너뛰지 않도록 한다.
+const CATCH_UP: f32 = 0.75;
+
+struct Landing {
+    from: f32,
+    elapsed: f32,
+    duration: f32,
+    /// 잠깐 밀린 프레임을 완화할 수 있는 남은 시간(초)
+    slack: f32,
+}
 
 /// 어디까지 했는지
 #[derive(Clone, Copy)]
@@ -40,7 +50,7 @@ pub struct Lane {
     /// 화면에 보이는, 비운 용량
     pub freed: f32,
     /// 일은 끝났고 물길의 끝으로 가는 중
-    pub landing: bool,
+    landing: Option<Landing>,
 }
 
 impl Default for Lane {
@@ -51,7 +61,26 @@ impl Default for Lane {
 
 impl Lane {
     pub fn new(known: bool) -> Self {
-        Lane { t: 0.0, x: 0.0, face: 1.0, back: false, known, heard: (0.0, 0.0), freed: 0.0, landing: false }
+        Lane { t: 0.0, x: 0.0, face: 1.0, back: false, known, heard: (0.0, 0.0), freed: 0.0, landing: None }
+    }
+
+    pub fn landing(&self) -> bool {
+        self.landing.is_some()
+    }
+
+    /// 남은 거리가 짧으면 기존 간격으로도 충분하다.
+    pub fn fast_finish(&self) -> bool {
+        self.landing.as_ref().is_some_and(|end| end.from < 0.85 && end.slack > 0.0)
+    }
+
+    /// 남은 거리가 짧으면 일찍 끝낸다. 전체 거리는 0.8초를 기준으로 한다.
+    pub fn finish(&mut self, visible: bool) {
+        self.landing = visible.then(|| Landing {
+            from: self.x,
+            elapsed: 0.0,
+            duration: (0.8 * (1.0 - self.x).sqrt()).max(0.2),
+            slack: 0.08,
+        });
     }
 
     /// 헤엄쳐 갈 곳. 큰 묶음을 통째로 지우는 동안에는 한참 소식이 없어서 그때까지의 빠르기로 어림한다.
@@ -74,19 +103,34 @@ impl Lane {
     pub fn step(&mut self, dt: f32, gone: Option<Gone>, freed: u64) {
         self.t += dt;
         near(&mut self.freed, freed as f32, 8.0 * dt, 1e6);
-        if self.landing {
+        if let Some(end) = &mut self.landing {
             self.back = false;
-            self.landing = near(&mut self.x, 1.0, 6.0 * dt, 0.01);
+            // 간혹 늦은 프레임은 33ms만큼만 움직인다. 누적 지연이 80ms를 넘으면
+            // 빠른 갱신을 끄고 실제 시간을 따라가서 완료 표시가 계속 늦어지지 않게 한다.
+            let delay = (dt - 1.0 / 30.0).clamp(0.0, end.slack);
+            end.slack -= delay;
+            end.elapsed += dt - delay;
+            // 양 끝에서 속도가 0이 되는 곡선으로 출발하고 멈춘다.
+            let p = (end.elapsed / end.duration).min(1.0);
+            self.x = end.from + (1.0 - end.from) * p * p * (3.0 - 2.0 * p);
+            if p == 1.0 {
+                self.landing = None;
+            }
         } else if let Some(gone) = gone {
             (self.known, self.back) = (true, false);
             let goal = self.goal(gone);
+            let limit = self.x + CATCH_UP * dt;
             near(&mut self.x, goal, 3.0 * dt, 0.001);
+            self.x = self.x.min(limit);
         } else {
-            self.x += STROLL * dt * if self.back { -1.0 } else { 1.0 };
+            // 방향을 트는 동안은 양쪽 물가에서 속도를 낮춘다.
+            let pace = (0.2 + 10.0 * self.x.min(1.0 - self.x)).min(1.0);
+            self.x += STROLL * dt * pace * if self.back { -1.0 } else { 1.0 };
             self.back = if self.back { self.x > 0.0 } else { self.x >= 1.0 };
             self.x = self.x.clamp(0.0, 1.0);
         }
-        near(&mut self.face, if self.back { -1.0 } else { 1.0 }, 14.0 * dt, 0.02);
+        let facing = if self.back { -1.0 } else { 1.0 };
+        self.face += (facing - self.face).clamp(-10.0 * dt, 10.0 * dt);
     }
 
     /// 움직임 없이 제자리에 둔다
@@ -100,13 +144,13 @@ impl Lane {
         CALM + (x * 0.085 - self.t * 2.6).sin() * 1.1 + (x * 0.041 + self.t * 1.7).sin() * 0.7
     }
 
-    /// 물길의 왼쪽 끝에서 `to` 까지 찬 물
-    fn fill(&self, g: &Gfx, to: f32) -> Result<Path> {
-        let count = ((to - BED.x) / 4.0).ceil().max(1.0);
+    /// 옅은 물과 진행 표시가 같은 물결을 쓰도록 한 번만 만든다.
+    fn fill(&self, g: &Gfx) -> Result<Path> {
+        let count = (BED.w / 4.0).ceil() as i32;
         let low = BED.y + BED.h;
-        let x = (0..=count as i32).map(|i| BED.x + (to - BED.x) * i as f32 / count);
-        let mut points: Vec<_> = x.map(|x| (x, self.surface(x))).collect();
-        points.extend([(to, low), (BED.x, low)]);
+        let x = (0..=count).map(|i| BED.x + BED.w * i as f32 / count as f32);
+        let bottom = [(BED.x + BED.w, low), (BED.x, low)];
+        let points: Vec<_> = x.map(|x| (x, self.surface(x))).chain(bottom).collect();
         g.both(&g.path(&points, true)?, &g.rounded(BED, BED.h / 2.0)?)
     }
 }
@@ -127,10 +171,13 @@ impl App {
 
         // 물이 캐릭터의 아래쪽을 가린다
         let pale = mix(t.sheet, t.water.0, 0.3);
-        g.fill_path(&lane.fill(g, BED.x + BED.w)?, pale);
+        let water = lane.fill(g)?;
+        g.fill_path(&water, pale);
         if lane.known {
             let end = if lane.x < 1.0 { x } else { BED.x + BED.w };
-            g.pour(&lane.fill(g, end)?, &[(BED.y, t.water.0), (BED.y + BED.h, t.water.1)])?;
+            g.clipped(Rect { w: end - BED.x, ..BED }, || {
+                g.pour(&water, &[(BED.y, t.water.0), (BED.y + BED.h, t.water.1)])
+            })?;
         }
         self.draw_wake(g, lane, x, if lane.known { WHITE } else { t.blue });
         Ok(())
@@ -157,6 +204,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 큰_묶음을_지워도_한_프레임에_뛰지_않는다() {
+        let mut lane = Lane::new(true);
+        let mut now = 0.0;
+        for dt in [0.033, 0.015, 0.05, 0.016, 0.033] {
+            let x = lane.x;
+            now += dt;
+            lane.step(dt, Some(Gone { now, done: 0.9, aim: 0.97 }), 0);
+            assert!(lane.x > x && lane.x - x <= dt * 0.76);
+        }
+    }
+
+    #[test]
+    fn 곧바로_끝나도_천천히_출발하고_멈춘다() {
+        let mut lane = Lane::new(true);
+        lane.finish(true);
+        assert!(lane.fast_finish());
+        let width = BED.w - 2.0 * SHORE;
+        let mut steps = vec![];
+        while lane.landing() {
+            let x = lane.x;
+            lane.step(0.016, None, 0);
+            steps.push((lane.x - x) * width);
+            assert!(steps.len() <= 51);
+        }
+        assert!(steps[0] < 1.0 && *steps.last().unwrap() < 1.0);
+        assert!(steps.iter().all(|d| (0.0..10.0).contains(d)));
+        assert_eq!(lane.x, 1.0);
+        assert!(!lane.fast_finish());
+    }
+
+    #[test]
+    fn 연속으로_밀리면_빠른_갱신을_멈추고_결과를_보여_준다() {
+        let mut lane = Lane::new(true);
+        lane.finish(true);
+        lane.step(0.1, None, 0);
+        assert!(lane.x < 0.01);
+        lane.step(0.1, None, 0);
+        assert!(!lane.fast_finish());
+        for _ in 0..7 {
+            lane.step(0.1, None, 0);
+        }
+        assert!(!lane.landing());
+        assert_eq!(lane.x, 1.0);
+    }
+
+    #[test]
+    fn 거의_다_왔으면_그리기_횟수를_늘리지_않는다() {
+        let mut lane = Lane::new(true);
+        lane.x = 0.9;
+        lane.finish(true);
+        assert!(lane.landing() && !lane.fast_finish());
+        for _ in 0..8 {
+            if lane.landing() {
+                lane.step(0.033, None, 0);
+            }
+        }
+        assert_eq!(lane.x, 1.0);
+        assert!(!lane.landing());
+    }
+
+    #[test]
+    fn 창을_숨기거나_움직임을_끄면_기다리지_않는다() {
+        let mut lane = Lane::new(true);
+        lane.finish(true);
+        lane.finish(false);
+        assert!(!lane.landing());
+        lane.finish(true);
+        lane.settle(None, 123);
+        assert!(!lane.landing());
+        assert_eq!(lane.freed, 123.0);
+    }
+
+    #[test]
     fn 한_만큼만_나아가고_되돌아가지_않는다() {
         let mut l = Lane::default();
         let (mut last, mut now) = (0.0, 0.0);
@@ -170,8 +290,8 @@ mod tests {
         }
         assert!(l.x > 0.89 && l.known);
         // 다 하면 1초 안에 끝에 닿는다
-        l.landing = true;
-        let steps = (0..100).take_while(|_| (l.step(0.033, None, 0), l.landing).1).count();
+        l.finish(true);
+        let steps = (0..100).take_while(|_| (l.step(0.033, None, 0), l.landing()).1).count();
         assert!(steps < 30, "{steps}");
         assert_eq!(l.x, 1.0);
     }
@@ -186,15 +306,15 @@ mod tests {
             back = l.back;
             assert!((0.0..=1.0).contains(&l.x) && !l.known);
         }
-        assert!((6..=10).contains(&turns), "{turns}");
+        assert!((4..=5).contains(&turns), "{turns}");
         // 돌아가던 길에 끝나도 끝까지 간다
-        l.landing = true;
+        l.finish(true);
         for _ in 0..30 {
-            if l.landing {
+            if l.landing() {
                 l.step(0.033, None, 0);
             }
         }
-        assert!(!l.landing && l.x == 1.0 && l.face == 1.0);
+        assert!(!l.landing() && l.x == 1.0 && l.face == 1.0);
     }
 
     #[test]
